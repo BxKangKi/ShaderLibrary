@@ -1,0 +1,168 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+#ifndef SHADERLIBRARY_FOLIAGE_HLSL
+#define SHADERLIBRARY_FOLIAGE_HLSL
+#pragma once
+// /Plugin/ShaderLibrary/Foliage.hlsl
+
+// Computes natural stem-hinged bending when characters or moving objects approach,
+// combined with directional wind gusts, stem lean, and high-frequency leaf flutter.
+// BendStrength controls foliage interaction strength (0 = disabled, 1 = default, >1 = stronger bend).
+// WindStrength controls wind sway & leaf flutter intensity (0 = calm, 1 = breeze, >1 = strong wind).
+float3 FoliageInteractiveBendWithDirection(
+    float3 WorldPos,
+    float3 ObjectPivotWS,
+    float ObjectRadius,
+    float4 Interactor0,
+    float4 Interactor1,
+    float4 Interactor2,
+    float4 Interactor3,
+    float WindStrength,
+    float2 WindDirection,
+    float BendStrength,
+    float Time)
+{
+    if (!all(isfinite(WorldPos)) || !all(isfinite(ObjectPivotWS)))
+        return float3(0.0f, 0.0f, 0.0f);
+
+    const float SafeRadius = max(isfinite(ObjectRadius) ? ObjectRadius : 25.0f, 25.0f);
+    const float SafeBend = isfinite(BendStrength) ? clamp(BendStrength, 0.0f, 10.0f) : 0.0f;
+    const float SafeWind = isfinite(WindStrength) ? clamp(WindStrength, 0.0f, 10.0f) : 0.0f;
+    const float SafeTime = isfinite(Time) ? Time : 0.0f;
+
+    const float BaseZ = ObjectPivotWS.z - SafeRadius * 0.5f;
+    const float HeightRatio = saturate((WorldPos.z - BaseZ) * rcp(max(SafeRadius * 1.4f, 40.0f)));
+    // Uniform overall distortion across the foliage volume rather than top-heavy quadratic amplification.
+    const float FlexWeight = lerp(0.75f, 1.0f, HeightRatio);
+
+    float3 TotalBend = float3(0.0f, 0.0f, 0.0f);
+    [branch] if (SafeBend > 1.0e-4f)
+    {
+        const float4 Interactors[4] = { Interactor0, Interactor1, Interactor2, Interactor3 };
+
+        [unroll] for (int i = 0; i < 4; ++i)
+        {
+            const float Radius = Interactors[i].w;
+            if (isfinite(Radius) && Radius > 1.0f && all(isfinite(Interactors[i].xyz)))
+            {
+                const float3 Delta = WorldPos - Interactors[i].xyz;
+                const float DistSq = dot(Delta, Delta);
+                const float RadiusSq = Radius * Radius;
+                if (DistSq < RadiusSq)
+                {
+                    const float Dist = sqrt(max(DistSq, 1.0e-4f));
+                    const float Falloff = 1.0f - saturate(Dist * rcp(Radius));
+                    const float Push = Falloff * Falloff * (3.0f - 2.0f * Falloff);
+
+                    const float2 Horiz = Delta.xy;
+                    const float HorizLenSq = dot(Horiz, Horiz);
+                    const float2 PushDirXY = (HorizLenSq > 1.0e-6f) ? (Horiz * rsqrt(HorizLenSq)) : float2(1.0f, 0.0f);
+                    const float PushRadiusBend = Push * Radius * SafeBend;
+                    const float HorizontalDisp = PushRadiusBend * 0.55f;
+                    const float VerticalDrop = -Push * PushRadiusBend * 0.22f;
+
+                    TotalBend += float3(PushDirXY * HorizontalDisp, VerticalDrop);
+                }
+            }
+        }
+
+        // Scale the maximum displacement ceiling smoothly with interaction strength while preventing blow-ups.
+        const float MaxDisp = SafeRadius * clamp(0.85f * max(SafeBend, 1.0f), 0.85f, 2.5f);
+        const float BendLenSq = dot(TotalBend, TotalBend);
+        if (BendLenSq > MaxDisp * MaxDisp)
+        {
+            TotalBend *= (MaxDisp * rsqrt(BendLenSq));
+        }
+    }
+
+    float3 WindOffset = float3(0.0f, 0.0f, 0.0f);
+    [branch] if (SafeWind > 1.0e-4f)
+    {
+        // Normalize wind direction with gentle organic yaw drift over time.
+        const float DirLenSq = all(isfinite(WindDirection)) ? dot(WindDirection, WindDirection) : 0.0f;
+        const float2 BaseDir = (DirLenSq > 1.0e-6f) ? (WindDirection * rsqrt(DirLenSq)) : float2(0.860f, 0.510f);
+        const float2 BasePerp = float2(-BaseDir.y, BaseDir.x);
+
+        // 1. Traveling gust wave sweeping across the landscape along WindDirection.
+        const float GustCoord = dot(WorldPos.xy, BaseDir) * 0.0042f + dot(WorldPos.xy, BasePerp) * 0.0018f;
+        const float GustSpeed = 1.35f + min(SafeWind, 4.0f) * 0.45f;
+        const float GustWaveA = sin(SafeTime * GustSpeed - GustCoord);
+        const float GustWaveB = sin(SafeTime * (GustSpeed * 0.57f) - GustCoord * 0.63f + 1.9f);
+        const float GustEnvelope = 0.45f + 0.55f * saturate(0.5f + 0.35f * GustWaveA + 0.25f * GustWaveB);
+
+        // 2. Primary directional stem sway + cross-breeze sway.
+        const float StemPhase = WorldPos.x * 0.011f + WorldPos.y * 0.014f;
+        const float PrimarySway = sin(SafeTime * (1.85f + min(SafeWind, 3.0f) * 0.35f) + StemPhase);
+        const float CrossSway = cos(SafeTime * 1.42f + StemPhase * 0.82f + 0.7f);
+        const float LeanAlongWind = (5.5f + PrimarySway * 8.5f) * GustEnvelope * SafeWind;
+        const float LeanCross = CrossSway * 4.2f * GustEnvelope * SafeWind;
+
+        // 3. Uniform high-frequency per-vertex leaf flutter & shimmer across the foliage.
+        const float LeafPhase = WorldPos.x * 0.078f + WorldPos.y * 0.093f + WorldPos.z * 0.067f;
+        const float FlutterFreq = 5.4f + min(SafeWind, 4.0f) * 1.8f;
+        const float FlutterA = sin(SafeTime * FlutterFreq + LeafPhase);
+        const float FlutterB = cos(SafeTime * (FlutterFreq * 1.37f) + LeafPhase * 1.45f);
+        const float FlutterAmp = 2.2f * GustEnvelope * SafeWind;
+        const float2 LeafFlutterXY = (BaseDir * FlutterA + BasePerp * (FlutterB * 0.75f)) * FlutterAmp;
+        const float LeafFlutterZ = sin(SafeTime * (FlutterFreq * 1.18f) + LeafPhase * 1.1f) * (FlutterAmp * 0.45f);
+
+        // 4. Natural downward arc droop as stems bend further into the wind.
+        const float2 HorizWind = BaseDir * LeanAlongWind + BasePerp * LeanCross + LeafFlutterXY;
+        const float WindHorizMag = length(HorizWind);
+        const float StemDroopZ = -min(WindHorizMag * 0.16f, SafeRadius * 0.25f);
+
+        WindOffset = float3(HorizWind, StemDroopZ + LeafFlutterZ);
+
+        // Clamp wind displacement so extreme WindStrength settings stay stable.
+        const float MaxWindDisp = SafeRadius * clamp(0.65f * max(SafeWind, 1.0f), 0.65f, 1.85f);
+        const float WindLenSq = dot(WindOffset, WindOffset);
+        if (WindLenSq > MaxWindDisp * MaxWindDisp)
+        {
+            WindOffset *= (MaxWindDisp * rsqrt(WindLenSq));
+        }
+    }
+
+    const float3 Out = (TotalBend + WindOffset) * FlexWeight;
+    return all(isfinite(Out)) ? Out : float3(0.0f, 0.0f, 0.0f);
+}
+
+// Compact 8-input entry point with explicit InteractionStrength, WindStrength, and WindDirection.
+float3 FoliageInteractiveBendCompact(
+    float3 WorldPos,
+    float4 Interactor0,
+    float4 Interactor1,
+    float4 Interactor2,
+    float4 Interactor3,
+    float InteractionStrength,
+    float WindStrength,
+    float2 WindDirection)
+{
+    // Use a gentle vertical flex mask anchored near ground/interactor base height.
+    float RefBaseZ = (isfinite(Interactor0.w) && Interactor0.w > 1.0f && isfinite(Interactor0.z))
+        ? (Interactor0.z - 80.0f)
+        : (WorldPos.z - 60.0f);
+    return FoliageInteractiveBendWithDirection(
+        WorldPos,
+        float3(WorldPos.xy, RefBaseZ + 45.0f),
+        90.0f,
+        Interactor0, Interactor1, Interactor2, Interactor3,
+        WindStrength, WindDirection, InteractionStrength, ResolvedView.GameTime);
+}
+
+// Compact 6-input entry point used by M_Foliage Custom node (default ambient breeze + interactive bend).
+float3 FoliageInteractiveBendCompact(
+    float3 WorldPos,
+    float4 Interactor0,
+    float4 Interactor1,
+    float4 Interactor2,
+    float4 Interactor3,
+    float InteractionStrength)
+{
+    return FoliageInteractiveBendCompact(
+        WorldPos,
+        Interactor0, Interactor1, Interactor2, Interactor3,
+        InteractionStrength,
+        0.65f,
+        float2(0.860f, 0.510f));
+}
+
+#endif
