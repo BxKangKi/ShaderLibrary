@@ -1,0 +1,389 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+#ifndef SKYBOX_HLSL
+#define SKYBOX_HLSL
+#pragma once
+// /Plugin/ShaderLibrary/Skybox.ush
+
+// Shared by the sun and textured moon: same angular support and edge coverage.
+float SkyDiskMask(float cosAngle, float radius)
+{
+    if (!isfinite(cosAngle) || !isfinite(radius) || !(radius > 0.0f)) return 0.0f;
+    radius = clamp(radius, 0.0001f, 0.35f);
+    cosAngle = clamp(cosAngle, -1.0f, 1.0f);
+    float sinR, cosR;
+    sincos(radius, sinR, cosR);
+    if (cosAngle < cosR) return 0.0f;
+    const float radial = sqrt(max(0.0f, (1.0f - cosAngle) * (1.0f + cosAngle))) * rcp(max(sinR, 1.0e-4f));
+    return 1.0f - smoothstep(0.94f, 1.0f, radial);
+}
+
+float CelestialCoverage(float3 viewDirection, float3 bodyDirection, float radius, float visibility)
+{
+    const float v2 = dot(viewDirection, viewDirection);
+    const float b2 = dot(bodyDirection, bodyDirection);
+    if (!isfinite(v2) || !isfinite(b2) || !(v2 > 1.0e-8f) || !(b2 > 1.0e-8f)
+        || !isfinite(visibility)) return 0.0f;
+    return SkyDiskMask(dot(viewDirection * rsqrt(v2), bodyDirection * rsqrt(b2)), radius)
+        * saturate(visibility);
+}
+
+float3 MoonRadiance(float3 textureColor, float brightness, float exposure)
+{
+    if (!all(isfinite(textureColor)) || !isfinite(brightness) || !isfinite(exposure)
+        || !(exposure > 0.0f)) return (float3)0;
+    return saturate(textureColor) * clamp(brightness, 0.0f, 0.65f) * rcp(max(exposure, 1.0e-6f));
+}
+
+float3 ComposeMoon(float3 background, float3 moonRadiance, float coverage)
+{
+    const float alpha = isfinite(coverage) ? saturate(coverage) : 0.0f;
+    if (alpha <= 0.0f) return background;
+    if (alpha >= 1.0f) return moonRadiance;
+    return lerp(background, moonRadiance, alpha);
+}
+
+float3 MoonUV(float3 viewDir, float3 lightDir, float size, float intensity)
+{
+    const float viewLengthSq = dot(viewDir, viewDir);
+    const float lightLengthSq = dot(lightDir, lightDir);
+    if (!isfinite(viewLengthSq) || !isfinite(lightLengthSq)
+        || !(viewLengthSq > 1.0e-8f) || !(lightLengthSq > 1.0e-8f)
+        || !isfinite(size) || !isfinite(intensity)
+        || !(size > 0.0f) || !(intensity > 0.0f)) return (float3)0;
+    const float3 V = viewDir * rsqrt(viewLengthSq);
+    const float3 M = lightDir * rsqrt(lightLengthSq);
+
+    const float cosA = dot(V, M);
+    const float radius = clamp(size, 0.0001f, 0.35f);
+    float sinR, cosR;
+    sincos(radius, sinR, cosR);
+
+    [branch] if (cosA >= cosR)
+    {
+        const float sign_z = (M.z >= 0.0f) ? 1.0f : -1.0f;
+        const float a = -rcp(sign_z + M.z);
+        const float b = M.x * M.y * a;
+
+        const float3 right = float3(1.0f + sign_z * M.x * M.x * a, sign_z * b, -sign_z * M.x);
+        const float3 upDir = float3(b, sign_z + M.y * M.y * a, -M.y);
+
+        const float invS = rcp(max(sinR, 1.0e-4f));
+        const float2 diskCoord = float2(dot(V, right), dot(V, upDir)) * invS;
+
+        const float radial = sqrt(max(0.0f, (1.0f - cosA) * (1.0f + cosA))) * invS;
+        const float edgeAlpha = 1.0f - smoothstep(0.94f, 1.0f, radial);
+        const float safeIntensity = saturate(intensity) * edgeAlpha;
+        return float3(saturate(diskCoord * 0.5f + 0.5f), safeIntensity);
+    }
+
+    return (float3)0;
+}
+
+float2 StarUV(float3 ViewDir, float3 MoonDir)
+{
+    const float viewLengthSq = dot(ViewDir, ViewDir);
+    const float moonLengthSq = dot(MoonDir, MoonDir);
+    if (!isfinite(viewLengthSq) || !isfinite(moonLengthSq)
+        || !(viewLengthSq > 1.0e-8f) || !(moonLengthSq > 1.0e-8f)) return (float2)0;
+    const float3 V = ViewDir * rsqrt(viewLengthSq);
+    const float3 M = MoonDir * rsqrt(moonLengthSq);
+
+    const float s = (M.z >= 0.0f) ? 1.0f : -1.0f;
+    const float a = -rcp(s + M.z);
+    const float b = M.x * M.y * a;
+    const float3 east = float3(1.0f + s * M.x * M.x * a, s * b, -s * M.x);
+    const float3 north = float3(b, s + M.y * M.y * a, -M.y);
+
+    const float2 localXY = float2(dot(V, east), dot(V, north));
+    const float distSq = dot(localXY, localXY);
+    if (distSq <= 1.0e-6f) return float2(0.5f, 0.5f);
+    const float dist = sqrt(distSq);
+    const float2 uv = (localXY * rcp(dist)) * asin(min(dist, 1.0f));
+    return uv * 0.5f + 0.5f;
+}
+
+// ============================================================================
+// Seamless Dome-Projected Skybox Clouds (4-Channel Texture + Zero Tile Seam)
+// ============================================================================
+// Cancellation-free sphere intersection in kilometres so FP32 never loses precision
+// or collapses to a zenith disk when ProjRayZ approaches 1.0.
+float SkyboxDomeHitDistance(float EarthRadiusMeters, float CloudAltitudeMeters, float ProjRayZ)
+{
+    const float R = max(EarthRadiusMeters, 1000.0f) * 0.001f;
+    const float H = max(CloudAltitudeMeters, 1.0f) * 0.001f;
+    const float Z = clamp(ProjRayZ, 0.001f, 1.0f);
+    const float RZ = R * Z;
+    const float Term = H * (2.0f * R + H);
+    const float Denom = sqrt(RZ * RZ + Term) + RZ;
+    return (Term * rcp(max(Denom, 1.0e-6f))) * 1000.0f;
+}
+
+float3 SkyboxRotateAroundZ(float3 V, float Degrees)
+{
+    const float Alpha = Degrees * (3.14159265f / 180.0f);
+    float SinA, CosA;
+    sincos(Alpha, SinA, CosA);
+    return float3(CosA * V.x - SinA * V.y, SinA * V.x + CosA * V.y, V.z);
+}
+
+float SkyboxPhaseHG(float G, float CosTheta)
+{
+    const float G2 = G * G;
+    const float Base = max(1.0f + G2 - 2.0f * G * CosTheta, 1.0e-4f);
+    return (1.0f - G2) * rcp(4.0f * 3.14159265f * Base * sqrt(Base));
+}
+
+float CloudHash21(float2 P)
+{
+    float3 P3 = frac(float3(P.xyx) * 0.1031f);
+    P3 += dot(P3, P3.yzx + 33.33f);
+    return frac((P3.x + P3.y) * P3.z);
+}
+
+float CloudValueNoise(float2 P)
+{
+    float2 I = floor(P);
+    float2 F = frac(P);
+    F = F * F * (3.0f - 2.0f * F);
+    float A = CloudHash21(I);
+    float B = CloudHash21(I + float2(1.0f, 0.0f));
+    float C = CloudHash21(I + float2(0.0f, 1.0f));
+    float D = CloudHash21(I + float2(1.0f, 1.0f));
+    return lerp(lerp(A, B, F.x), lerp(C, D, F.x), F.y);
+}
+
+float CloudFBM(float2 P)
+{
+    float Sum = 0.0f;
+    float Amp = 0.52f;
+    const float2x2 Rot = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
+    [unroll] for (int i = 0; i < 4; ++i)
+    {
+        Sum += Amp * CloudValueNoise(P);
+        P = mul(Rot, P) * 2.07f + float2(17.3f, 31.7f);
+        Amp *= 0.50f;
+    }
+    return saturate(Sum);
+}
+
+// Shared cloud density evaluator for Volumetric Cloud material compatibility.
+float EvaluateCloudField(float2 PlanarPos, float Time, float Speed, float Coverage)
+{
+    const float SafeSpeed = isfinite(Speed) ? Speed : 0.25f;
+    const float SafeTime = isfinite(Time) ? Time : 0.0f;
+    const float2 Drift = float2(1.0f, 0.35f) * (SafeSpeed * SafeTime * 0.035f);
+    const float Base = CloudFBM(PlanarPos + Drift);
+    const float Detail = CloudFBM(PlanarPos * 2.15f - Drift * 0.55f + float2(5.2f, 11.4f));
+    const float Raw = saturate(Base * 0.72f + Detail * 0.28f);
+    const float SafeCov = saturate(isfinite(Coverage) ? Coverage : 0.24f);
+    if (SafeCov <= 0.005f) return 0.0f;
+    const float Overcast = smoothstep(0.78f, 0.98f, SafeCov);
+    // Keep clear-sky volumetric clouds airy and scattered (plenty of open sky), while
+    // smoothly building into full overcast during rain/snow.
+    const float LowThresh = lerp(0.94f, 0.36f, SafeCov);
+    const float HighThresh = lerp(0.995f, 0.72f, SafeCov);
+    const float ClearShape = pow(smoothstep(LowThresh, HighThresh, Raw), 1.35f) * smoothstep(0.0f, 0.20f, SafeCov);
+    const float OvercastShape = lerp(0.55f, 1.0f, Raw);
+    return lerp(ClearShape, OvercastShape, Overcast);
+}
+
+// Partition-of-unity 4-tap staggered raised-cosine sampler (sin^2 + cos^2 == 1 identically).
+// Every texture border (frac(u)=0 or frac(v)=0) has exact 0.0 weight and 0.0 derivative, and
+// Texture2DSampleGrad uses continuous analytical derivatives -> ZERO tile seams and ZERO mip seams
+// even when CloudMap borders are not seamlessly tileable.
+float4 SampleCloudMapSeamless(Texture2D CloudMap, SamplerState CloudSampler, float2 UV, float2 dUVdx, float2 dUVdy)
+{
+    const float2 F = frac(UV);
+    const float2 S = sin(F * 3.14159265f);
+    const float2 W0 = S * S;        // 0 at border 0 & 1, 1 at center 0.5
+    const float2 W1 = 1.0f - W0;    // cos^2(pi * F) = sin^2(pi * (F + 0.5))
+
+    const float4 T00 = Texture2DSampleGrad(CloudMap, CloudSampler, F, dUVdx, dUVdy);
+    const float4 T10 = Texture2DSampleGrad(CloudMap, CloudSampler, frac(UV + float2(0.5f, 0.0f)), dUVdx, dUVdy);
+    const float4 T01 = Texture2DSampleGrad(CloudMap, CloudSampler, frac(UV + float2(0.0f, 0.5f)), dUVdx, dUVdy);
+    const float4 T11 = Texture2DSampleGrad(CloudMap, CloudSampler, frac(UV + float2(0.5f, 0.5f)), dUVdx, dUVdy);
+
+    return T00 * (W0.x * W0.y)
+         + T10 * (W1.x * W0.y)
+         + T01 * (W0.x * W1.y)
+         + T11 * (W1.x * W1.y);
+}
+
+// Combines the 4 independent cloud-shape channels (RGBA) of CloudMap using per-channel Strength weights.
+float CombineCloudChannels(float4 SampleRGBA, float4 ChannelStrength)
+{
+    const float4 Weighted = saturate(SampleRGBA * ChannelStrength);
+    const float Transmittance =
+        (1.0f - Weighted.r) *
+        (1.0f - Weighted.g) *
+        (1.0f - Weighted.b) *
+        (1.0f - Weighted.a);
+    return saturate(1.0f - Transmittance);
+}
+
+/**
+ * Evaluates 4-channel seamless dome-projected clouds directly in the skybox material.
+ * Preserves exact signature for M_Skybox.uasset zero-graph-edit drop-in.
+ */
+float3 SkyboxClouds(
+    Texture2D CloudMap,
+    SamplerState CloudSampler,
+    float3 ViewDir,
+    float3 LightDir,
+    float3 LightColor,
+    float3 SkyColor,
+    float Time,
+    float RotationDeg,
+    float WindDirDeg,
+    float Speed,
+    float Altitude,
+    float4 Strength,
+    float Density,
+    float Enabled,
+    out float CloudOpacity)
+{
+    CloudOpacity = 0.0f;
+    if (!isfinite(Enabled) || Enabled <= 0.001f) return (float3)0;
+    const float VLenSq = dot(ViewDir, ViewDir);
+    if (!isfinite(VLenSq) || VLenSq <= 1.0e-8f) return (float3)0;
+    const float3 Ray = ViewDir * rsqrt(VLenSq);
+    if (Ray.z <= -0.06f) return (float3)0;
+
+    // C-infinity smooth curved-earth dome projection.
+    // Keep ProjRayZ strictly inside (0, 1] and use the cancellation-free dome intersection
+    // so zenith rays never invert or clamp HitDist to 1.0 (which caused a circular zenith artifact).
+    const float EarthRadius = 6378100.0f;
+    const float SafeAlt = clamp(isfinite(Altitude) ? Altitude : 2000.0f, 200.0f, 20000.0f);
+    const float SoftRayZ = 0.5f * (Ray.z + sqrt(Ray.z * Ray.z + 0.0064f));
+    const float ProjRayZ = clamp(SoftRayZ * 0.998f, 0.015f, 1.0f);
+    const float HitDist = SkyboxDomeHitDistance(EarthRadius, SafeAlt, ProjRayZ);
+    const float3 PanoPos = float3(Ray.x, Ray.y, ProjRayZ) * HitDist;
+    const float3 RotPano = (isfinite(RotationDeg) && abs(RotationDeg) > 1.0e-4f)
+        ? SkyboxRotateAroundZ(PanoPos, RotationDeg)
+        : PanoPos;
+
+    const float SafeSpeed = isfinite(Speed) ? Speed : 0.25f;
+    const float SafeTime = isfinite(Time) ? Time : 0.0f;
+    const float WindRad = (isfinite(WindDirDeg) ? WindDirDeg : 0.0f) * (3.14159265f / 180.0f);
+    float SinW, CosW;
+    sincos(WindRad, SinW, CosW);
+    const float2 WindVec = float2(CosW, SinW);
+    const float2 PlanarUV = RotPano.xy * rcp(max(SafeAlt * 6.5f, 1.0f));
+    const float2 Drift = WindVec * (SafeSpeed * SafeTime * 0.014f);
+
+#if PIXELSHADER && !RAYHITGROUPSHADER && !RAYCALLABLESHADER
+    // Continuous analytical derivatives computed BEFORE frac() so mip selection never forms seams.
+    const float2 dUVdx = clamp(ddx(PlanarUV), -0.25f, 0.25f);
+    const float2 dUVdy = clamp(ddy(PlanarUV), -0.25f, 0.25f);
+#else
+    const float2 dUVdx = float2(0.0f, 0.0f);
+    const float2 dUVdy = float2(0.0f, 0.0f);
+#endif
+
+    const float SafeDensity = clamp(isfinite(Density) ? Density : 1.0f, 0.0f, 8.0f);
+    const float4 SafeStrength = all(isfinite(Strength)) ? saturate(Strength) : float4(0.60f, 0.40f, 0.25f, 0.18f);
+    const float OvercastFactor = smoothstep(1.30f, 2.35f, SafeDensity);
+
+    // Seamless 4-channel cloud sampling (zero tile borders, zero polar pinch).
+    const float2 UVPrimary = PlanarUV + Drift;
+    const float4 TexPrimary = SampleCloudMapSeamless(CloudMap, CloudSampler, UVPrimary, dUVdx, dUVdy);
+    const float PrimaryCoverage = CombineCloudChannels(TexPrimary, SafeStrength);
+
+    float RawCloud = PrimaryCoverage;
+    [branch] if (OvercastFactor > 0.001f)
+    {
+        const float2 UVSecondary = PlanarUV * 1.47f - Drift * 0.55f + float2(0.37f, 0.61f);
+        const float4 TexSecondary = SampleCloudMapSeamless(CloudMap, CloudSampler, UVSecondary, dUVdx * 1.47f, dUVdy * 1.47f);
+        const float SecondaryCoverage = CombineCloudChannels(TexSecondary, SafeStrength);
+        RawCloud = saturate(lerp(PrimaryCoverage, max(PrimaryCoverage, SecondaryCoverage * 0.85f), OvercastFactor));
+    }
+
+    // Sun-facing directional derivative for 3D billow lighting.
+    const float LLenSq = dot(LightDir, LightDir);
+    const float3 SafeLight = (isfinite(LLenSq) && LLenSq > 1.0e-8f) ? (LightDir * rsqrt(LLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    const float2 SunStep = SafeLight.xy * 0.035f;
+    const float4 TexSun = SampleCloudMapSeamless(CloudMap, CloudSampler, UVPrimary + SunStep, dUVdx, dUVdy);
+    const float SunCoverage = CombineCloudChannels(TexSun, SafeStrength);
+    const float SelfShadow = saturate(0.58f + (PrimaryCoverage - SunCoverage) * 2.4f);
+    const float HGPhase = min(0.80f, SkyboxPhaseHG(0.66f, dot(SafeLight, Ray)) * 1.25f);
+
+    // Analytical sky illumination strictly decoupled from per-pixel SkyColor so stars,
+    // sun disk, and moon disk behind the cloud layer NEVER leak into CloudColor.
+    const float SunElev = SafeLight.z;
+    const float DayFactor = smoothstep(-0.04f, 0.22f, SunElev);
+    const float NightFactor = 1.0f - smoothstep(-0.10f, 0.05f, SunElev);
+    const float GoldenHour = smoothstep(-0.08f, 0.04f, SunElev) * (1.0f - smoothstep(0.06f, 0.36f, SunElev));
+    const float NoonFactor = smoothstep(0.20f, 0.70f, SunElev);
+
+    const float3 NightUnder  = float3(0.36f, 0.42f, 0.58f);
+    const float3 SunsetUnder = float3(0.72f, 0.42f, 0.48f);
+    const float3 DayUnder    = float3(0.66f, 0.72f, 0.82f);
+    const float3 ClearUnder  = lerp(lerp(DayUnder, SunsetUnder, GoldenHour), NightUnder, NightFactor);
+
+    const float3 NightTop    = float3(0.50f, 0.58f, 0.76f);
+    const float3 SunsetTop   = float3(1.18f, 0.54f, 0.24f);
+    const float3 LowSunTop   = float3(1.06f, 0.86f, 0.66f);
+    const float3 NoonTop     = float3(1.00f, 0.99f, 0.97f);
+    const float3 ClearTop    = lerp(lerp(lerp(LowSunTop, NoonTop, NoonFactor), SunsetTop, GoldenHour), NightTop, NightFactor);
+
+    const float3 StormUnder  = float3(0.24f, 0.27f, 0.32f);
+    const float3 StormTop    = lerp(float3(0.46f, 0.49f, 0.54f), float3(0.64f, 0.44f, 0.35f), GoldenHour * 0.40f);
+
+    const float3 UnderColor  = lerp(ClearUnder, StormUnder, OvercastFactor);
+    const float3 TopColor    = lerp(ClearTop, StormTop, OvercastFactor);
+
+    const float3 SafeLightColor = all(isfinite(LightColor)) ? clamp(LightColor, 0.0f, 4.0f) : float3(1.0f, 0.96f, 0.90f);
+    const float LightLuma = max(dot(SafeLightColor, float3(0.2126f, 0.7152f, 0.0722f)), 0.25f);
+    const float ClearAmbient = lerp(0.0045f, 1.35f * LightLuma, DayFactor) + GoldenHour * 0.22f;
+    const float StormAmbient = lerp(0.0022f, 0.48f * LightLuma, DayFactor) + GoldenHour * 0.08f;
+    const float AmbientScale = lerp(ClearAmbient, StormAmbient, OvercastFactor);
+
+    const float LitFactor = saturate(lerp(SelfShadow * 0.76f + HGPhase * 0.30f, RawCloud * 0.58f + 0.16f, OvercastFactor));
+    const float ShadeScale = lerp(lerp(0.58f, 1.15f, LitFactor), lerp(0.42f, 0.78f, LitFactor), OvercastFactor);
+    const float3 CloudColor = lerp(UnderColor, TopColor, LitFactor) * (AmbientScale * ShadeScale);
+
+    // Clear clouds reach 1.0 in dense cores (occluding sun/moon/stars); overcast fills 100% smoothly to horizon.
+    const float ClearAlpha = smoothstep(0.08f, 0.62f, RawCloud * max(SafeDensity, 0.25f));
+    const float HorizonFade = lerp(
+        smoothstep(-0.02f, 0.10f, Ray.z),
+        smoothstep(-0.055f, 0.015f, Ray.z),
+        OvercastFactor);
+    CloudOpacity = saturate(lerp(ClearAlpha, 1.0f, OvercastFactor) * HorizonFade * saturate(Enabled));
+    return all(isfinite(CloudColor)) ? max(CloudColor, 0.0f) : (float3)0;
+}
+
+// Overload for UE5 Material VectorParameter default RGB (float3) output pin.
+float3 SkyboxClouds(
+    Texture2D CloudMap,
+    SamplerState CloudSampler,
+    float3 ViewDir,
+    float3 LightDir,
+    float3 LightColor,
+    float3 SkyColor,
+    float Time,
+    float RotationDeg,
+    float WindDirDeg,
+    float Speed,
+    float Altitude,
+    float3 Strength,
+    float Density,
+    float Enabled,
+    out float CloudOpacity)
+{
+    return SkyboxClouds(
+        CloudMap, CloudSampler,
+        ViewDir, LightDir, LightColor, SkyColor,
+        Time, RotationDeg, WindDirDeg, Speed, Altitude,
+        float4(Strength, 0.20f), Density, Enabled,
+        CloudOpacity);
+}
+
+float3 ComposeSkyboxClouds(float3 SkyBackground, float3 CloudColor, float CloudOpacity)
+{
+    const float Alpha = isfinite(CloudOpacity) ? saturate(CloudOpacity) : 0.0f;
+    const float3 SafeSky = all(isfinite(SkyBackground)) ? SkyBackground : (float3)0;
+    const float3 SafeCloud = all(isfinite(CloudColor)) ? CloudColor : (float3)0;
+    return lerp(SafeSky, SafeCloud, Alpha);
+}
+
+#endif

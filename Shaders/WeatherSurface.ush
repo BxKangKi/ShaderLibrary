@@ -1,0 +1,304 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+#ifndef RS_WEATHER_SURFACE_USH
+#define RS_WEATHER_SURFACE_USH
+#include "/Plugin/ShaderLibrary/WeatherDepth.ush"
+#include "/Plugin/ShaderLibrary/RainRipples.ush"
+
+// Periodic 2D hash with modulo-1024 lattice wrap so noise stays bit-exact across
+// PeriodCm (262144 cm) world-origin rebasing and loses zero precision far from origin.
+float RS_WeatherHash21(float2 Cell)
+{
+    const float2 Wrapped = Cell - floor(Cell * (1.0f / 1024.0f)) * 1024.0f;
+    float3 P3 = frac(float3(Wrapped.xyx) * 0.1031f);
+    P3 += dot(P3, P3.yzx + 33.33f);
+    return frac((P3.x + P3.y) * P3.z);
+}
+
+float RS_WeatherValueNoise(float2 P)
+{
+    const float2 I = floor(P);
+    const float2 F = frac(P);
+    const float2 U = F * F * (3.0f - 2.0f * F);
+    const float A = RS_WeatherHash21(I);
+    const float B = RS_WeatherHash21(I + float2(1.0f, 0.0f));
+    const float C = RS_WeatherHash21(I + float2(0.0f, 1.0f));
+    const float D = RS_WeatherHash21(I + float2(1.0f, 1.0f));
+    return lerp(lerp(A, B, U.x), lerp(C, D, U.x), U.y);
+}
+
+// 3-octave world-space dissolve noise in [0, 1] (cell sizes 256 / 64 / 16 cm all divide 262144 cm).
+float RS_WeatherDissolveNoise(float2 WorldXY)
+{
+    const float N0 = RS_WeatherValueNoise(WorldXY * (1.0f / 256.0f));
+    const float N1 = RS_WeatherValueNoise(WorldXY * (1.0f / 64.0f) + float2(17.0f, 31.0f));
+    const float N2 = RS_WeatherValueNoise(WorldXY * (1.0f / 16.0f) + float2(53.0f, 11.0f));
+    const float Raw = N0 * 0.58f + N1 * 0.28f + N2 * 0.14f;
+    return saturate((Raw - 0.15f) * (1.0f / 0.70f));
+}
+
+float3 RS_RippleLayer(float2 WorldXY, float CellCm, float TimeSec, float Speed)
+{
+    return RS_SampleRippleLayer(WorldXY, CellCm, TimeSec, Speed, 0.42f, 0.36f, 0.44f, 1.70f);
+}
+
+// Evaluates 2-layer subtle raindrop ripples with branch early-out so distant pixels skip all math.
+float3 RS_EvaluateRainRipples(float2 GroundXY, float TimeSec, float RippleStrength)
+{
+    float2 Grad = float2(0.0f, 0.0f);
+    float Crest = 0.0f;
+    [branch] if (isfinite(RippleStrength) && RippleStrength > 0.01f)
+    {
+        const float SafeTime = isfinite(TimeSec) ? TimeSec : 0.0f;
+        const float3 L1 = RS_RippleLayer(GroundXY, 22.0f, SafeTime, 1.08f);
+        const float3 L2 = RS_RippleLayer(GroundXY + float2(7.3f, 19.1f), 34.0f, SafeTime + 0.41f, 0.84f);
+        Grad = (L1.xy * 0.52f + L2.xy * 0.36f) * RippleStrength;
+        Crest = saturate((L1.z * 0.52f + L2.z * 0.36f) * RippleStrength);
+    }
+    return float3(Grad, Crest);
+}
+
+float3 RS_WeatherRippleNormal(float3 Ground, float3 ToEye, float3 Observer,
+    float3 State, float3 PatternOffset, float3 CombinedGrid)
+{
+#if RAYHITGROUPSHADER || RAYCALLABLESHADER
+    return float3(0.0f, 0.0f, 1.0f);
+#endif
+
+    const float ToEyeLenSq = dot(ToEye, ToEye);
+    const float3 SafeToEye = (isfinite(ToEyeLenSq) && ToEyeLenSq > 1.0e-6f)
+        ? (ToEye * rsqrt(ToEyeLenSq))
+        : float3(0.0f, 0.0f, 1.0f);
+
+#if PIXELSHADER && !RAYHITGROUPSHADER && !RAYCALLABLESHADER
+    const float3 dGX = ddx_fine(Ground);
+    const float3 dGY = ddy_fine(Ground);
+    float3 SurfaceN = cross(dGX, dGY);
+    const float NLenSq = dot(SurfaceN, SurfaceN);
+    const float Span = max(length(dGX), length(dGY));
+    const bool bDerivFinite = all(isfinite(dGX)) && all(isfinite(dGY)) && isfinite(NLenSq) && isfinite(Span);
+    const bool bValidN = bDerivFinite && NLenSq > 1.0e-8f && Span < 40.0f;
+    SurfaceN = bValidN ? (SurfaceN * rsqrt(NLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    if (dot(SurfaceN, SafeToEye) < 0.0f) SurfaceN = -SurfaceN;
+    if (SurfaceN.z < 0.0f) SurfaceN = float3(0.0f, 0.0f, 1.0f);
+#else
+    float3 SurfaceN = float3(0.0f, 0.0f, 1.0f);
+#endif
+
+    // Flatten micro-jitter on flat floors for crisp puddle reflections while preserving hillside curvature.
+    const float FlatLevelBlend = smoothstep(0.965f, 0.995f, SurfaceN.z);
+    SurfaceN = lerp(SurfaceN, float3(0.0f, 0.0f, 1.0f), FlatLevelBlend);
+    SurfaceN.z = max(SurfaceN.z, 0.05f);
+    SurfaceN *= rsqrt(max(dot(SurfaceN, SurfaceN), 1.0e-6f));
+
+    float3 WorldN = SurfaceN;
+    [branch] if (CombinedGrid.z <= -1.5f && isfinite(State.x) && State.x > 0.001f
+        && isfinite(CombinedGrid.y) && CombinedGrid.y > 0.005f)
+    {
+        const float3 Diff = Ground - Observer;
+        const float DistSq = dot(Diff, Diff);
+        [branch] if (isfinite(DistSq) && DistSq < 1822500.0f)
+        {
+            const float Distance = sqrt(max(DistSq, 0.0f));
+            const float RippleFade = (1.0f - smoothstep(450.0f, 1350.0f, Distance)) * smoothstep(0.90f, 0.98f, SurfaceN.z);
+            const float WetNorm = saturate(State.x);
+            const float RippleStrength = saturate(CombinedGrid.y) * WetNorm * RippleFade;
+            [branch] if (RippleStrength > 0.01f)
+            {
+                const float3 Ripple = RS_EvaluateRainRipples(Ground.xy, PatternOffset.z, RippleStrength);
+                if (all(isfinite(Ripple.xy)))
+                {
+                    WorldN.xy -= SurfaceN.z * 0.10f * Ripple.xy;
+                    WorldN.z = max(WorldN.z, 0.05f);
+                    WorldN *= rsqrt(max(dot(WorldN, WorldN), 1.0e-6f));
+                }
+            }
+        }
+    }
+
+    if (!all(isfinite(WorldN)) || WorldN.z <= 0.0f)
+    {
+        return float3(0.0f, 0.0f, 1.0f);
+    }
+
+    return WorldN;
+}
+
+// Deferred Decal surface weather entry point (M_WeatherDecal — Roughness + Opacity, roof-masked).
+// Dissolves receding wet/snow coverage directly to 0.0 via world-space noise rather than global
+// semi-transparent fading, preventing white self-glow, auto-exposure pumping, and broken reflections.
+float RS_WeatherSurface(float3 Ground, float3 ToEye, float3 Grid, float3 Observer,
+    float3 State, float3 Map, float3 PatternOffset, float3 HistoryGrid, float3 CombinedGrid, Texture2D Roof,
+    SamplerState RoofSampler, Texture2D History, SamplerState HistorySampler,
+    out float OutOpacity)
+{
+    OutOpacity = 0.0f;
+
+#if RAYHITGROUPSHADER || RAYCALLABLESHADER
+    return 1.0f;
+#endif
+
+    // Early out when weather stock is zero, any input is non-finite, or depth capture is not yet ready.
+    if (!all(isfinite(CombinedGrid))
+        || CombinedGrid.z > -1.5f
+        || !all(isfinite(State))
+        || !all(isfinite(Ground))
+        || !all(isfinite(ToEye))
+        || !all(isfinite(Grid))
+        || !all(isfinite(Observer))
+        || !all(isfinite(Map))
+        || !all(isfinite(HistoryGrid))
+        || (State.x <= 0.001f && State.y <= 0.001f))
+    {
+        return 1.0f;
+    }
+
+    // Global ocean underwater exclusion: PatternOffset.x > 0.5 means ocean active, PatternOffset.y is ocean local Z.
+    if (PatternOffset.x > 0.5f && Ground.z <= PatternOffset.y + 2.0f) return 1.0f;
+
+    const float ToEyeLenSq = dot(ToEye, ToEye);
+    const float3 SafeToEye = (isfinite(ToEyeLenSq) && ToEyeLenSq > 1.0e-6f)
+        ? (ToEye * rsqrt(ToEyeLenSq))
+        : float3(0.0f, 0.0f, 1.0f);
+
+#if PIXELSHADER && !RAYHITGROUPSHADER && !RAYCALLABLESHADER
+    const float3 dGroundX = ddx_fine(Ground);
+    const float3 dGroundY = ddy_fine(Ground);
+    const bool bDerivFinite = all(isfinite(dGroundX)) && all(isfinite(dGroundY));
+    float3 N = bDerivFinite ? cross(dGroundX, dGroundY) : float3(0.0f, 0.0f, 1.0f);
+    const float NLenSq = dot(N, N);
+    N = (bDerivFinite && isfinite(NLenSq) && NLenSq > 1.0e-8f)
+        ? (N * rsqrt(NLenSq))
+        : float3(0.0f, 0.0f, 1.0f);
+    if (dot(N, SafeToEye) < 0.0f) N = -N;
+    if (N.z < 0.0f) return 1.0f;
+#else
+    float3 N = float3(0.0f, 0.0f, 1.0f);
+#endif
+
+    // Flatten micro-jitter on flat floors; preserve hillside curvature.
+    const float FlatBlend = smoothstep(0.95f, 0.992f, N.z);
+    N = lerp(N, float3(0.0f, 0.0f, 1.0f), FlatBlend);
+    N.z = max(N.z, 0.05f);
+    N *= rsqrt(max(dot(N, N), 1.0e-6f));
+
+    const float Facing = N.z;
+    const float Slope = smoothstep(0.68f, 0.92f, Facing);
+    if (Slope <= 0.0f) return 1.0f;
+
+    const float3 EyeDiff = Ground - Observer;
+    const float DistSq = dot(EyeDiff, EyeDiff);
+    if (!isfinite(DistSq)) return 1.0f;
+    const float Distance = sqrt(max(DistSq, 0.0f));
+    const float Radius = max(State.z, 1.0f);
+    const float RadialNorm = Distance * rcp(Radius);
+    const float Edge = 1.0f - smoothstep(0.45f, 0.98f, RadialNorm);
+    if (Edge <= 0.0f) return 1.0f;
+    // Smooth radial boundary envelope applied directly to decal opacity so outer borders interpolate seamlessly.
+    const float RadialOpacityFade = 1.0f - smoothstep(0.58f, 0.98f, RadialNorm);
+
+#if PIXELSHADER && !RAYHITGROUPSHADER && !RAYCALLABLESHADER
+    const float PixelWorldSpan = max(length(dGroundX), length(dGroundY));
+    const float MaxCoplanarSpan = max(35.0f, Distance * 0.025f);
+    const float SilhouetteGuard = bDerivFinite
+        ? (1.0f - smoothstep(MaxCoplanarSpan, MaxCoplanarSpan * 2.5f, PixelWorldSpan))
+        : 0.0f;
+    if (SilhouetteGuard <= 0.001f) return 1.0f;
+#else
+    const float SilhouetteGuard = 1.0f;
+#endif
+
+    const float3 DeltaFromGrid = Ground - Grid;
+    const float2 SurfaceSlope = -N.xy * rcp(max(N.z, 0.1f));
+    const float CoarseWidth = HistoryGrid.z;
+    float3 CoarseDeltaFromGrid = DeltaFromGrid;
+    if (CoarseWidth > Map.y + 1.0f && isfinite(CombinedGrid.x) && CombinedGrid.x >= 0.0f)
+    {
+        const float Packed = CombinedGrid.x;
+        const float EncX = floor(Packed / SL_ROOF_COARSE_DELTA_PACK_STRIDE);
+        const float EncY = Packed - EncX * SL_ROOF_COARSE_DELTA_PACK_STRIDE;
+        const float2 CoarseOffsetXY = float2(
+            (EncX - SL_ROOF_COARSE_DELTA_PACK_BIAS) * SL_ROOF_XY_SNAP_CM,
+            (EncY - SL_ROOF_COARSE_DELTA_PACK_BIAS) * SL_ROOF_XY_SNAP_CM);
+        CoarseDeltaFromGrid = float3(DeltaFromGrid.xy - CoarseOffsetXY, DeltaFromGrid.z);
+    }
+    const float RawExposure = RS_WeatherExposureDual(DeltaFromGrid, CoarseDeltaFromGrid, SurfaceSlope,
+        Map.x, Map.y, CoarseWidth, HistoryGrid.x, HistoryGrid.y, Map.z, Roof, History);
+    const float Exposure = isfinite(RawExposure) ? saturate(RawExposure) : 0.0f;
+    if (Exposure <= 0.001f) return 1.0f;
+
+    const float AreaWeight = Exposure * Slope * Edge;
+    const float RawWet = saturate(State.x) * AreaWeight;
+    const float RawSnow = saturate(State.y) * AreaWeight;
+    if (RawWet <= 0.001f && RawSnow <= 0.001f) return 1.0f;
+
+    // World-space noise dissolve with distance-widened feather for smooth boundary transitions.
+    const float Feather = lerp(0.08f, 0.24f, smoothstep(0.40f, 0.96f, RadialNorm));
+    float WetMask = 0.0f;
+    if (RawWet > 0.001f)
+    {
+        const float WetNoise = RS_WeatherDissolveNoise(Ground.xy);
+        WetMask = smoothstep(WetNoise, WetNoise + Feather, RawWet * (1.0f + Feather));
+    }
+    float SnowMask = 0.0f;
+    if (RawSnow > 0.001f)
+    {
+        const float SnowNoise = RS_WeatherDissolveNoise(Ground.xy + float2(73.0f, 139.0f));
+        SnowMask = smoothstep(SnowNoise, SnowNoise + Feather, RawSnow * (1.0f + Feather));
+    }
+    if (WetMask <= 0.005f && SnowMask <= 0.005f)
+    {
+        OutOpacity = 0.0f;
+        return 1.0f;
+    }
+
+    // Distance-culled raindrop ripples (skipped completely beyond 13.5 m or when inactive).
+    float RippleCrest = 0.0f;
+    [branch] if (Distance < 1350.0f && WetMask > 0.02f && isfinite(CombinedGrid.y) && CombinedGrid.y > 0.005f)
+    {
+        const float ActiveRain = saturate(CombinedGrid.y) * WetMask * Exposure;
+        const float RippleFade = (1.0f - smoothstep(450.0f, 1350.0f, Distance)) * smoothstep(0.90f, 0.98f, Facing);
+        const float RippleStrength = ActiveRain * RippleFade;
+        [branch] if (RippleStrength > 0.01f)
+        {
+            const float RawCrest = RS_EvaluateRainRipples(Ground.xy, PatternOffset.z, RippleStrength).z;
+            RippleCrest = isfinite(RawCrest) ? saturate(RawCrest) : 0.0f;
+        }
+    }
+
+    // Physically bounded roughness with distance, grazing-angle, and fade-out matte lift so
+    // receding/drying weather decals never mirror Lumen/sky radiance into an emissive-like glow.
+    const float NdotV = saturate(dot(N, SafeToEye));
+    const float DistRoughnessLift = smoothstep(1400.0f, 8500.0f, Distance) * 0.38f;
+    const float GrazingLift = pow(1.0f - NdotV, 3.0f) * 0.24f;
+    const float FlatPuddleMask = smoothstep(0.955f, 0.99f, Facing);
+    const float BaseWetRoughness = saturate(lerp(0.28f, 0.20f, FlatPuddleMask) + RippleCrest * 0.10f + DistRoughnessLift + GrazingLift);
+    // Lift roughness to matte (>=0.75, above Lumen/SSR trace ceiling) early while drying/clearing
+    // so receding weather decals never trigger mirror-like Lumen/sky reflection blowout.
+    const float WetFadeGloss = smoothstep(0.12f, 0.78f, WetMask) * smoothstep(0.15f, 0.72f, saturate(State.x));
+    const float WetRoughness = lerp(0.96f, BaseWetRoughness, WetFadeGloss);
+
+    // Smooth boundary interpolation across radial edge, roof-shadow exposure edge, slope, and global stock fade-out.
+    const float StockTailFade = smoothstep(0.03f, 0.20f, max(saturate(State.x), saturate(State.y)));
+    const float BoundaryFade = RadialOpacityFade * smoothstep(0.0f, 0.22f, Exposure) * smoothstep(0.0f, 0.22f, Slope) * StockTailFade;
+    const float GrazingOpacityAtten = lerp(0.50f, 1.0f, smoothstep(0.04f, 0.32f, NdotV));
+    const float DistanceOpacityAtten = lerp(1.0f, 0.65f, smoothstep(3500.0f, 12000.0f, Distance));
+
+    const float Film = WetMask * lerp(0.74f, 0.88f, FlatPuddleMask);
+    const float Powder = SnowMask * lerp(0.80f, 0.90f, FlatPuddleMask);
+
+    const float Alpha = Powder + Film * (1.0f - Powder);
+    const float SnowShare = Powder * rcp(max(Alpha, 1.0e-5f));
+    const float RawOpacity = saturate(Alpha) * SilhouetteGuard * BoundaryFade * GrazingOpacityAtten * DistanceOpacityAtten;
+    OutOpacity = (isfinite(RawOpacity) && RawOpacity >= 0.03f) ? min(saturate(RawOpacity), 0.90f) : 0.0f;
+    if (OutOpacity <= 0.0f)
+    {
+        return 1.0f;
+    }
+
+    const float SnowRoughness = saturate(0.90f + DistRoughnessLift * 0.12f);
+    const float CombinedRoughness = lerp(WetRoughness, SnowRoughness, SnowShare);
+    const float OutRoughness = lerp(0.96f, CombinedRoughness, smoothstep(0.03f, 0.70f, OutOpacity));
+    return isfinite(OutRoughness) ? clamp(OutRoughness, 0.20f, 0.96f) : 1.0f;
+}
+
+#endif

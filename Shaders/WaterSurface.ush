@@ -1,0 +1,408 @@
+// Natural, temporally stable multi-octave water surface normals for M_Water (Raster & Hardware Ray Tracing).
+// Preserves SampleWaterSlope, WaterSurfaceNormalQuality, and WaterRainRipplesMasked signatures.
+#ifndef SL_WATER_SURFACE_HLSL
+#define SL_WATER_SURFACE_HLSL
+
+float2 SampleWaterSlope(Texture2D WaveTexture, SamplerState WaveSampler, float2 UV)
+{
+    return Texture2DSample(WaveTexture, WaveSampler, UV).rg - 0.5f;
+}
+
+float2 SampleWaterSlopeGrad(Texture2D WaveTexture, SamplerState WaveSampler, float2 UV, float2 dUVdx, float2 dUVdy)
+{
+#if PIXELSHADER
+    return Texture2DSampleGrad(WaveTexture, WaveSampler, UV, dUVdx, dUVdy).rg - 0.5f;
+#else
+    // Hit shaders have no pixel quad from which to obtain a mip gradient.
+    return Texture2DSampleLevel(WaveTexture, WaveSampler, UV, 0.0f).rg - 0.5f;
+#endif
+}
+
+float2 RotateSlope(float2 Slope, float CosA, float SinA)
+{
+    return float2(Slope.x * CosA + Slope.y * SinA, -Slope.x * SinA + Slope.y * CosA);
+}
+
+float2 RotateUV(float2 UV, float CosA, float SinA)
+{
+    return float2(UV.x * CosA - UV.y * SinA, UV.x * SinA + UV.y * CosA);
+}
+
+float2 WaterNearSlope(Texture2D WaveTexture, SamplerState WaveSampler, float2 nearUV,
+    float2 dNearDx, float2 dNearDy, float t, float safeDepth, float QualityLevel)
+{
+    const float nearFootprintSq = max(dot(dNearDx, dNearDx), dot(dNearDy, dNearDy));
+    const float aliasDamp = rcp(1.0f + nearFootprintSq * 24.0f);
+
+    const float2 w0 = SampleWaterSlopeGrad(
+        WaveTexture, WaveSampler,
+        nearUV * 0.92f + t * float2(0.036f, 0.019f),
+        dNearDx * 0.92f, dNearDy * 0.92f);
+    const float2 uv1 = RotateUV(nearUV + w0 * 0.05f, 0.7986f, 0.6018f) * 1.37f;
+    float2 w1 = SampleWaterSlopeGrad(
+        WaveTexture, WaveSampler,
+        uv1 + t * float2(-0.028f, 0.034f),
+        RotateUV(dNearDx, 0.7986f, 0.6018f) * 1.37f,
+        RotateUV(dNearDy, 0.7986f, 0.6018f) * 1.37f);
+    w1 = RotateSlope(w1, 0.7986f, 0.6018f);
+
+    float2 nearSlope = (w0 * 0.58f + w1 * (0.46f * aliasDamp));
+
+    [branch] if (QualityLevel >= 0.5f)
+    {
+        const float2 uvSwell = RotateUV(nearUV, 0.4848f, -0.8746f) * 0.49f;
+        float2 swell = SampleWaterSlopeGrad(
+            WaveTexture, WaveSampler,
+            uvSwell + t * float2(0.014f, -0.021f),
+            RotateUV(dNearDx, 0.4848f, -0.8746f) * 0.49f,
+            RotateUV(dNearDy, 0.4848f, -0.8746f) * 0.49f);
+        swell = RotateSlope(swell, 0.4848f, -0.8746f);
+        nearSlope = nearSlope * 0.76f + swell * 0.44f;
+    }
+
+    [branch] if (QualityLevel >= 1.5f)
+    {
+        const float chopFade = (1.0f - saturate(safeDepth * (1.0f / 3600.0f))) * aliasDamp;
+        [branch] if (chopFade > 0.02f)
+        {
+            const float2 uvChop = RotateUV(nearUV + w1 * 0.03f, -0.3420f, 0.9397f) * 2.13f;
+            float2 chop = SampleWaterSlopeGrad(
+                WaveTexture, WaveSampler,
+                uvChop + t * float2(-0.058f, -0.041f),
+                RotateUV(dNearDx, -0.3420f, 0.9397f) * 2.13f,
+                RotateUV(dNearDy, -0.3420f, 0.9397f) * 2.13f);
+            chop = RotateSlope(chop, -0.3420f, 0.9397f);
+            nearSlope += chop * (0.14f * chopFade * chopFade);
+        }
+    }
+
+    [branch] if (QualityLevel >= 2.5f)
+    {
+        const float microFade = (1.0f - saturate(safeDepth * (1.0f / 1500.0f))) * aliasDamp * aliasDamp;
+        [branch] if (microFade > 0.02f)
+        {
+            const float2 uvMicro = RotateUV(nearUV, 0.9272f, -0.3746f) * 3.85f;
+            float2 micro = SampleWaterSlopeGrad(
+                WaveTexture, WaveSampler,
+                uvMicro + t * float2(0.092f, -0.074f),
+                RotateUV(dNearDx, 0.9272f, -0.3746f) * 3.85f,
+                RotateUV(dNearDy, 0.9272f, -0.3746f) * 3.85f);
+            micro = RotateSlope(micro, 0.9272f, -0.3746f);
+            nearSlope += micro * (0.07f * microFade * microFade);
+        }
+    }
+    return nearSlope;
+}
+
+float2 WaterFarSlope(Texture2D WaveTexture, SamplerState WaveSampler, float2 farUV,
+    float2 dFarDx, float2 dFarDy, float t, float QualityLevel)
+{
+    float2 farSlope = SampleWaterSlopeGrad(
+        WaveTexture, WaveSampler,
+        farUV * 0.95f + t * float2(0.013f, -0.009f),
+        dFarDx * 0.95f, dFarDy * 0.95f);
+    [branch] if (QualityLevel >= 0.5f)
+    {
+        const float2 farUV2 = RotateUV(farUV, 0.6428f, 0.7660f) * 1.43f;
+        float2 farB = SampleWaterSlopeGrad(
+            WaveTexture, WaveSampler,
+            farUV2 + t * float2(-0.011f, 0.012f),
+            RotateUV(dFarDx, 0.6428f, 0.7660f) * 1.43f,
+            RotateUV(dFarDy, 0.6428f, 0.7660f) * 1.43f);
+        farB = RotateSlope(farB, 0.6428f, 0.7660f);
+        farSlope = farSlope * 0.58f + farB * 0.48f;
+    }
+    return farSlope;
+}
+
+float3 WaterSurfaceNormalQuality(Texture2D WaveTexture, SamplerState WaveSampler,
+    float2 Position, float Time, float Speed, float NearScale, float FarScale,
+    float NearStrength, float FarStrength, float ViewDepth, float BlendStart, float BlendLength,
+    float QualityLevel)
+{
+    const float safeNearScale = max(abs(isfinite(NearScale) ? NearScale : 100.0f), 100.0f);
+    const float safeFarScale = max(abs(isfinite(FarScale) ? FarScale : 100.0f), 100.0f);
+    const float2 nearUV = Position * rcp(safeNearScale);
+    const float2 farUV = Position * rcp(safeFarScale);
+    const float t = (isfinite(Time) ? Time : 0.0f) * clamp(isfinite(Speed) ? Speed : 1.0f, -4.0f, 4.0f);
+    const float safeDepth = max(isfinite(ViewDepth) ? ViewDepth : 0.0f, 0.0f);
+
+    // Compute clean, un-warped screen-space UV derivatives once so domain-warped octaves never
+    // perturb hardware mip selection or cause reflection shimmer during camera movement.
+#if PIXELSHADER
+    const float2 dNearDx = ddx(nearUV);
+    const float2 dNearDy = ddy(nearUV);
+    const float2 dFarDx = ddx(farUV);
+    const float2 dFarDy = ddy(farUV);
+#else
+    const float2 dNearDx = 0.0f, dNearDy = 0.0f, dFarDx = 0.0f, dFarDy = 0.0f;
+#endif
+    float blend = saturate((safeDepth - max(BlendStart, 0.0f)) * rcp(max(BlendLength, 100.0f)));
+    blend = blend * blend * (3.0f - 2.0f * blend);
+
+    // Explicit gradients are computed before branching. Outside the blend interval an
+    // entire octave group has exactly zero weight and cannot affect the visible normal.
+    float2 nearSlope = 0.0f;
+    float2 farSlope = 0.0f;
+    [branch] if (blend < 1.0f && NearStrength > 0.0f)
+        nearSlope = WaterNearSlope(WaveTexture, WaveSampler, nearUV, dNearDx, dNearDy, t, safeDepth, QualityLevel);
+    [branch] if (blend > 0.0f && FarStrength > 0.0f)
+        farSlope = WaterFarSlope(WaveTexture, WaveSampler, farUV, dFarDx, dFarDy, t, QualityLevel);
+    float2 slope = lerp(
+        nearSlope * (1.12f * clamp(NearStrength, 0.0f, 1.5f)),
+        farSlope * (1.05f * clamp(FarStrength, 0.0f, 1.5f)),
+        blend);
+
+    const float farFootprint = sqrt(max(dot(dFarDx, dFarDx), dot(dFarDy, dFarDy)));
+    slope *= rcp(1.0f + farFootprint * 2.5f);
+
+    if (!all(isfinite(slope))) return float3(0.0f, 0.0f, 1.0f);
+    slope = clamp(slope, -0.30f, 0.30f);
+    return float3(slope.x, slope.y, 1.0f) * rsqrt(1.0f + dot(slope, slope));
+}
+
+#include "/Plugin/ShaderLibrary/RainRipples.ush"
+
+float2 WaterRippleHash2(float2 Cell)
+{
+    return RS_RippleHash2(Cell);
+}
+
+float2 WaterRippleLayer(float2 WorldXY, float CellCm, float TimeSec, float Speed)
+{
+    // Water only uses the gradient. Inlining discards the unused crest channel.
+    return RS_SampleRippleLayer(WorldXY, CellCm, TimeSec, Speed, 0.45f, 0.3844f, 0.46f, 1.65f).xy;
+}
+
+float WaterOpacity(FMaterialPixelParameters Parameters, float Opacity, float FaceSign, float WaterDepth, float SurfaceDepth, float FadeDist)
+{
+    float front = saturate(FaceSign);
+    float depthBehind = max(WaterDepth - SurfaceDepth, 0.0f);
+    float shore = saturate(depthBehind / max(FadeDist, 1.0f));
+    shore = shore * shore * (3.0f - 2.0f * shore);
+    float ndv = saturate(abs(Parameters.CameraVector.z));
+    float f1 = 1.0f - ndv;
+    float f2 = f1 * f1;
+    float fresnel = f2 * f2;
+    return saturate(lerp(saturate(Opacity), 0.90f, fresnel) * shore) * front;
+}
+
+
+#include "/Plugin/ShaderLibrary/WeatherDepth.ush"
+
+// Water uses the exact MPC_ShaderLibrary WeatherCaptureOrigin & WeatherCaptureParams
+// paired with the runtime R16F roof-depth target bound to WeatherRoofDepth.
+float WaterCeilingExposure(float3 WorldPos, float4 CaptureOrigin, float4 CaptureParams, Texture2D Roof)
+{
+    const float OrthoWidth = CaptureOrigin.w > 1.0f ? CaptureOrigin.w : SL_ROOF_WIDTH_CM;
+    const float FarCm = CaptureParams.x > 1.0f ? CaptureParams.x : SL_ROOF_DEPTH_CM;
+    const float CaptureTopZ = CaptureParams.y > 1.0f ? CaptureParams.y : SL_ROOF_TOP_OFFSET_CM;
+    const float BiasCm = CaptureParams.z > 0.0f ? CaptureParams.z : SL_ROOF_BIAS_CM;
+    const float DepthRes = CaptureParams.w >= 1.0f ? CaptureParams.w : SL_ROOF_RESOLUTION;
+
+    float BorderDist = 0.0f;
+    const float Covered = RS_WeatherCoveredSample(WorldPos - CaptureOrigin.xyz, float2(0.0f, 0.0f),
+        DepthRes, OrthoWidth, FarCm, CaptureTopZ, BiasCm, Roof, BorderDist);
+    return saturate(1.0f - Covered * smoothstep(0.0f, 0.05f, BorderDist));
+}
+
+// -----------------------------------------------------------------------------
+// Evaluates an immutable world-fixed isotropic expanding circular wave packet
+// (Huygens wavelet):
+//   PosRad      = (OriginWorldX, OriginWorldY, WaterSurfaceZ, InitialRadius)
+//   PulseParams = (AgeSeconds, WaveSpeedCmPerSec, LiveStrength, WavelengthCm)
+//
+// Because every packet has a frozen world-space origin and zero directional
+// velocity vector, rotating the player or camera can NEVER rotate existing waves.
+// Overlapping circular packets emitted along a moving path naturally superpose
+// into a physical curved V-wake behind swimmers, boats, and dynamic props.
+// Returns float4(SlopeX, SlopeY, HeightDispZ, FoamMask).
+// -----------------------------------------------------------------------------
+float4 EvaluateWorldLockedRipplePulse(
+    float3 WorldPos,
+    float4 PosRad,
+    float4 PulseParams)
+{
+    if (!all(isfinite(PosRad)) || !all(isfinite(PulseParams)))
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const float InitialRadius = PosRad.w;
+    const float Age = PulseParams.x;
+    const float WaveSpeed = PulseParams.y;
+    const float Strength = PulseParams.z;
+    const float Wavelength = clamp(PulseParams.w, 36.0f, 240.0f);
+    if (InitialRadius <= 1.0f || InitialRadius > 1000.0f || Strength <= 0.004f || Age < 0.0f || WaveSpeed <= 1.0f)
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const float VerticalGate = 1.0f - smoothstep(24.0f, 64.0f, abs(WorldPos.z - PosRad.z));
+    if (VerticalGate <= 0.001f)
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const float2 Delta = WorldPos.xy - PosRad.xy;
+    const float DistSq = dot(Delta, Delta);
+
+    // Expanding circular wavefront radius and dispersive packet width.
+    const float WaveFront = InitialRadius + WaveSpeed * Age;
+    const float PacketWidth = Wavelength * (0.95f + Age * 0.32f);
+    const float OuterBound = WaveFront + PacketWidth * 2.6f;
+    if (DistSq >= OuterBound * OuterBound)
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const float InnerBound = max(WaveFront - PacketWidth * 2.6f, 0.0f);
+    if (DistSq <= InnerBound * InnerBound)
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const float R = sqrt(max(DistSq, 1.0e-4f));
+    const float PacketDist = R - WaveFront;
+    const float NormDist = PacketDist * rcp(max(PacketWidth, 12.0f));
+    const float GaussEnv = exp(-0.5f * NormDist * NormDist);
+    if (GaussEnv <= 0.002f)
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    // Smooth birth ramp (avoids pop on emission) + cylindrical 1/sqrt(R) energy conservation.
+    const float BirthFade = smoothstep(0.0f, 0.14f, Age);
+    const float CenterMask = smoothstep(InitialRadius * 0.15f, max(InitialRadius * 0.65f, 12.0f), R);
+    const float EnergySpread = rsqrt(1.0f + max(R - InitialRadius, 0.0f) * rcp(max(InitialRadius * 2.4f, 45.0f)));
+    const float Envelope = BirthFade * CenterMask * EnergySpread * GaussEnv * VerticalGate;
+    if (Envelope <= 0.001f)
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const float K0 = 6.2831853f * rcp(Wavelength);
+    const float K1 = K0 * 1.78f;
+    const float Phase0 = PacketDist * K0;
+    const float Phase1 = PacketDist * K1;
+
+    const float Amp = 3.8f * Strength * Envelope;
+    const float WaveVal = sin(Phase0) + 0.28f * sin(Phase1);
+    const float dWave_dR = cos(Phase0) * K0 + 0.28f * cos(Phase1) * K1;
+    const float dEnv_dR = -NormDist * rcp(max(PacketWidth, 12.0f));
+    const float Height = WaveVal * Amp;
+    const float dHeight_dR = (dWave_dR + WaveVal * dEnv_dR) * Amp;
+
+    const float2 GradR = Delta * rcp(R);
+    const float2 Slope = clamp(GradR * dHeight_dR, -0.55f, 0.55f);
+    const float Foam = saturate(Envelope * Strength * 0.42f);
+
+    return float4(Slope.x, Slope.y, Height, Foam);
+}
+
+// Dynamic water surface interaction wake for up to 4 world-fixed circular wave packets:
+//   PosN = (OriginWorldX, OriginWorldY, WaterSurfaceZ, InitialRadius)
+//   VelN = (AgeSeconds, WaveSpeedCmPerSec, LiveStrength, WavelengthCm)
+float4 WaterInteractionWake(
+    float3 WorldPos,
+    float Time,
+    float4 Pos0, float4 Vel0,
+    float4 Pos1, float4 Vel1,
+    float4 Pos2, float4 Vel2,
+    float4 Pos3, float4 Vel3)
+{
+    if (!all(isfinite(WorldPos)))
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const float4 Positions[4] = { Pos0, Pos1, Pos2, Pos3 };
+    const float4 Meta[4]      = { Vel0, Vel1, Vel2, Vel3 };
+
+    float2 TotalSlope = float2(0.0f, 0.0f);
+    float TotalDispZ = 0.0f;
+    float TotalFoam = 0.0f;
+
+    [unroll] for (int i = 0; i < 4; ++i)
+    {
+        const float4 Wake = EvaluateWorldLockedRipplePulse(WorldPos, Positions[i], Meta[i]);
+        TotalSlope += Wake.xy;
+        TotalDispZ += Wake.z;
+        TotalFoam  += Wake.w;
+    }
+
+    return float4(
+        clamp(TotalSlope.x, -0.75f, 0.75f),
+        clamp(TotalSlope.y, -0.75f, 0.75f),
+        clamp(TotalDispZ, -22.0f, 22.0f),
+        saturate(TotalFoam));
+}
+
+// Convenience wrapper that perturbs a world-space water normal using WaterInteractionWake().
+float3 ApplyWaterInteractionNormal(
+    float3 BaseNormal,
+    float3 WorldPos,
+    float Time,
+    float4 Pos0, float4 Vel0,
+    float4 Pos1, float4 Vel1,
+    float4 Pos2, float4 Vel2,
+    float4 Pos3, float4 Vel3)
+{
+    const float4 Wake = WaterInteractionWake(WorldPos, Time, Pos0, Vel0, Pos1, Vel1, Pos2, Vel2, Pos3, Vel3);
+    const float3 Combined = float3(BaseNormal.xy + Wake.xy, max(BaseNormal.z, 0.25f));
+    return Combined * rsqrt(max(dot(Combined, Combined), 1.0e-6f));
+}
+
+// Ceiling-masked, distance-culled water rain ripples + multi-actor world-fixed isotropic
+// Huygens water ripple packets driven by MPC WeatherCaptureOrigin & WeatherCaptureParams:
+//   - Clear weather multi-pulse table mode (CaptureOrigin.w < -10000):
+//       ActiveCount = clamp(round(-CaptureOrigin.w - 10000), 0, 32)
+//       Roof (32x2 RGBA32F data texture):
+//         Row 0 (i, 0) = (OriginWorldX, OriginWorldY, WaterSurfaceZ, InitialRadius)
+//         Row 1 (i, 1) = (AgeSeconds, WaveSpeedCmPerSec, LiveStrength, WavelengthCm)
+//     Supports up to 32 simultaneous immutable world-locked wave packets directly inside M_Water.
+//   - Rain/Snow weather (CaptureOrigin.w > 1): ceiling-masked rain ripples using Roof depth map.
+float3 WaterRainRipplesMasked(
+    float3 WorldPos, float4 CaptureOrigin, float4 CaptureParams, float Time, float ViewDepth, float RainIntensity,
+    Texture2D Roof, SamplerState RoofSampler, float3 BaseNormal)
+{
+    const float SafeRain = isfinite(RainIntensity) ? saturate(RainIntensity) : 0.0f;
+    const float SafeDepth = isfinite(ViewDepth) ? max(ViewDepth, 0.0f) : 4500.0f;
+    const float SafeTime = isfinite(Time) ? Time : 0.0f;
+
+    float2 AddedSlope = float2(0.0f, 0.0f);
+
+    // 1) World-fixed isotropic Huygens ripple superposition (zero rotation coupling).
+    // CaptureOrigin.w encodes:
+    //   -10000 - Count : clear weather wake pulses only
+    //   -20000 - Count : rain weather wake pulses + simultaneous rain ripples
+    const bool bDualRainWakeMode = all(isfinite(CaptureOrigin)) && CaptureOrigin.w < -19999.5f;
+    const bool bWakeTableMode = all(isfinite(CaptureOrigin)) && CaptureOrigin.w < -10000.0f;
+    [branch] if (SafeDepth < 4500.0f && bWakeTableMode)
+    {
+        const float CountBase = bDualRainWakeMode ? 20000.0f : 10000.0f;
+        const int ActiveCount = clamp((int)round(-CaptureOrigin.w - CountBase), 0, 32);
+        const float InteractFade = 1.0f - smoothstep(3000.0f, 4500.0f, SafeDepth);
+        [loop] for (int i = 0; i < ActiveCount; ++i)
+        {
+            const float4 PosRad = Roof.Load(int3(i, 0, 0));
+            const float4 PulseParams = Roof.Load(int3(i, 1, 0));
+            const float4 Wake = EvaluateWorldLockedRipplePulse(WorldPos, PosRad, PulseParams);
+            AddedSlope += Wake.xy * InteractFade;
+        }
+    }
+
+    // 2) Rain ripples: ceiling-masked via Roof depth map when CaptureOrigin.w > 1, or open-water
+    // blended alongside active interaction wakes in dual rain+wake mode (CaptureOrigin.w < -19999.5).
+    [branch] if (SafeRain > 0.005f && SafeDepth < 1450.0f && (CaptureOrigin.w > 1.0f || bDualRainWakeMode))
+    {
+        const float Fade = 1.0f - smoothstep(450.0f, 1450.0f, SafeDepth);
+        [branch] if (SafeRain * Fade > 0.008f)
+        {
+            const float Exposure = bDualRainWakeMode
+                ? 1.0f
+                : WaterCeilingExposure(WorldPos, CaptureOrigin, CaptureParams, Roof);
+            const float Strength = SafeRain * Fade * Exposure;
+            [branch] if (Strength > 0.008f)
+            {
+                const float2 G1 = WaterRippleLayer(WorldPos.xy, 24.0f, SafeTime, 1.12f);
+                const float2 G2 = WaterRippleLayer(WorldPos.xy + float2(9.1f, 21.7f), 38.0f, SafeTime + 0.39f, 0.86f);
+                AddedSlope += (G1 * 0.22f + G2 * 0.16f) * Strength;
+            }
+        }
+    }
+
+    if (dot(AddedSlope, AddedSlope) <= 1.0e-8f)
+    {
+        return BaseNormal;
+    }
+
+    const float3 Combined = float3(BaseNormal.xy + clamp(AddedSlope, -0.75f, 0.75f), max(BaseNormal.z, 0.25f));
+    return Combined * rsqrt(max(dot(Combined, Combined), 1.0e-6f));
+}
+
+#endif

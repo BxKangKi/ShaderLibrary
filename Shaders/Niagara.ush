@@ -1,0 +1,14 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+#ifndef SL_NIAGARA_USH
+#define SL_NIAGARA_USH
+
+// Wraps a world-space particle position toroidally inside [BoxCenter - BoxExtent, BoxCenter + BoxExtent].
+float3 RS_WrapWeatherBox(float3 ParticlePos, float3 BoxCenter, float3 BoxExtent)
+{
+    const float3 SafeExtent = max(BoxExtent, float3(1.0f, 1.0f, 1.0f));
+    const float3 BoxSize = SafeExtent * 2.0f;
+    const float3 Delta = ParticlePos - BoxCenter;
+    return BoxCenter + (Delta - BoxSize * floor((Delta + SafeExtent) / BoxSize));
+}
+
+#endif
