@@ -1,0 +1,119 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+#ifndef SHADER_LIBRARY_HLSL
+#define SHADER_LIBRARY_HLSL
+#pragma once
+#if POST_PROCESS_MATERIAL
+#include "/Plugin/ShaderLibrary/Underwater.ush"
+#endif
+// /Plugin/ShaderLibrary/ShaderLibrary.ush
+
+float3 HitProxyClip(float3 Color, float x)
+{
+#if HIT_PROXY_SHADER
+    clip(x);
+#endif
+    return Color;
+}
+
+float InvLerp(float a, float b, float v)
+{
+    const float denom = b - a;
+    return (isfinite(denom) && abs(denom) > 1.0e-6f) ? ((v - a) * rcp(denom)) : 0.0f;
+}
+
+float3 SafeNormalize3(float3 V, float3 Fallback)
+{
+    const float LenSq = dot(V, V);
+    return (isfinite(LenSq) && LenSq > 1.0e-8f) ? (V * rsqrt(LenSq)) : Fallback;
+}
+
+float3 NormalToTangent(float3 NormalMap)
+{
+    return SafeNormalize3(NormalMap * 2.0f - 1.0f, float3(0.0f, 0.0f, 1.0f));
+}
+
+float2 ParticlePosToScreenUV(float3 World, float3 View, float FlipY)
+{
+    const float3 TranslatedWorld = World + LWCHackToFloat(ResolvedView.PreViewTranslation);
+    const float4 clipPos = mul(float4(TranslatedWorld, 1.0f), ResolvedView.TranslatedWorldToClip);
+
+    const float w = (clipPos.w < 0.0f ? -1.0f : 1.0f) * max(abs(clipPos.w), 1.0e-6f);
+    const float2 ndc = clipPos.xy * rcp(w);
+
+    const float2 uvScale = float2(0.5f, FlipY ? -0.5f : 0.5f);
+    // Both Y conventions map NDC zero to the viewport center. Only the slope changes sign.
+    const float2 uvBias = float2(0.5f, 0.5f);
+
+    return saturate(ndc * uvScale + uvBias);
+}
+
+float3 WorldToTangent(float3 TangentWS, float3 NormalWS, float3 NormalMap)
+{
+    TangentWS = SafeNormalize3(TangentWS, float3(1.0f, 0.0f, 0.0f));
+    NormalWS = SafeNormalize3(NormalWS, float3(0.0f, 0.0f, 1.0f));
+    const float3 BinormalWS = SafeNormalize3(cross(NormalWS, TangentWS), float3(0.0f, 1.0f, 0.0f));
+    const float3 TangentNormal = SafeNormalize3(NormalMap * 2.0f - 1.0f, float3(0.0f, 0.0f, 1.0f));
+
+    return SafeNormalize3(
+        TangentWS * TangentNormal.x +
+        BinormalWS * TangentNormal.y +
+        NormalWS * TangentNormal.z,
+        NormalWS);
+}
+
+float4 NormalFromBase(float3 L, float3 R, float3 T, float3 B, float3 C)
+{
+    const float3 Weight = float3(0.299f, 0.587f, 0.114f);
+    const float dX = dot(R - L, Weight);
+    const float dY = dot(T - B, Weight);
+    const float HeightCenter = dot(C, Weight);
+
+    float3 normal = SafeNormalize3(float3(-dX, -dY, 1.0f), float3(0.0f, 0.0f, 1.0f));
+    normal.z = saturate(normal.z);
+
+    const float3 normalMap = normal * 0.5f + 0.5f;
+    return float4(HeightCenter, normalMap.g, -normalMap.b, normalMap.r);
+}
+
+float CausticsFadeOut(float Z, float MinZ, float MaxZ, float3 ObjPos)
+{
+    const float DeltaZ = abs(ObjPos.z - Z);
+    return saturate(InvLerp(MaxZ, MinZ, DeltaZ)) * saturate(InvLerp(0.0f, MinZ, DeltaZ));
+}
+
+
+// -----------------------------------------------------------------------------
+// Placement Guide Mesh Edge-Only Mask (Desktop & Mobile Shipping-safe)
+// Produces a crisp 0..1 OpacityMask highlighting silhouette rims (Fresnel) and
+// hard geometric creases (screen-space normal discontinuity), so the guide mesh
+// renders only its contours without opaque interior fill.
+// -----------------------------------------------------------------------------
+float EvaluatePlacementGuideEdgeMask(
+    FMaterialPixelParameters Parameters,
+    float FresnelPower,
+    float EdgeThreshold,
+    float CreaseSensitivity)
+{
+    const float3 N = SafeNormalize3(Parameters.WorldNormal, float3(0.0f, 0.0f, 1.0f));
+    const float3 V = SafeNormalize3(Parameters.CameraVector, float3(0.0f, 0.0f, 1.0f));
+    const float SafePow = clamp(isfinite(FresnelPower) ? FresnelPower : 2.6f, 0.5f, 8.0f);
+    const float SafeThresh = clamp(isfinite(EdgeThreshold) ? EdgeThreshold : 0.35f, 0.05f, 0.95f);
+    const float SafeCrease = clamp(isfinite(CreaseSensitivity) ? CreaseSensitivity : 2.2f, 0.1f, 10.0f);
+
+    // 1) Silhouette rim edge (grazing angles)
+    const float Rim = pow(1.0f - saturate(abs(dot(N, V))), SafePow);
+
+    // 2) Geometric crease/corner edge via fine screen-space normal derivatives
+#if PIXELSHADER
+    const float3 dNdx = ddx_fine(N);
+    const float3 dNdy = ddy_fine(N);
+    const float Crease = saturate((length(dNdx) + length(dNdy)) * SafeCrease);
+
+#else
+    const float Crease = 0.0f;
+#endif
+    const float EdgeSignal = max(Rim, Crease);
+    return step(SafeThresh, EdgeSignal);
+}
+
+#endif

@@ -1,0 +1,176 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+// Custom Wireframe Guide Material HLSL Library
+//
+// Recommended UE5 Material Setup (M_Wireframe):
+//   - Material Domain: Surface
+//   - Blend Mode: Translucent (or Masked)
+//   - Shading Model: Unlit
+//   - Two Sided: True
+//   - Custom Node Include File Paths: /Plugin/ShaderLibrary/Wireframe.ush
+//   - Custom Node Inputs:
+//       WorldPosition  (Absolute World Position)
+//       WorldNormal    (VertexNormalWS)
+//       CameraVector   (CameraVectorWS)
+//       WireColor      (Vector3 Parameter, e.g. (0.12, 0.90, 1.0))
+//       LineThickness  (Scalar Parameter, default 1.35)
+//       GridSpacingCm  (Scalar Parameter, default 50.0; <= 0 disables grid)
+//       FillOpacity    (Scalar Parameter, default 0.06; 0 for pure wireframe)
+//   - Additional Output: OutOpacity (CMOT Float1)
+//   - Custom Node Code:
+//       return SL_EvaluateWireframe(
+//           WorldPosition, WorldNormal, CameraVector,
+//           WireColor, LineThickness, GridSpacingCm, FillOpacity, OutOpacity);
+//     (SL_EvaluatePlacementWireframe is also kept as a compatible alias.)
+
+#ifndef SL_WIREFRAME_USH
+#define SL_WIREFRAME_USH
+
+// Extracts crisp anti-aliased silhouette, crease, and hard-edge wireframe lines using
+// screen-space derivatives of world normal and world position (works on any mesh without UVs).
+// Guarded to PIXELSHADER only so SM6 RayTracing / PathTracing hit shaders (closesthit/anyhit)
+// never emit forbidden DerivFineX/DerivFineY DXIL opcodes.
+float SL_ComputeGeometryEdgeMask(float3 WorldPosition, float3 WorldNormal, float LineThickness)
+{
+#if PIXELSHADER && !RAYHITGROUPSHADER && !RAYCALLABLESHADER
+    const float3 SafeN = WorldNormal * rsqrt(max(dot(WorldNormal, WorldNormal), 1.0e-6f));
+    const float SafeThick = clamp(LineThickness, 0.4f, 4.0f);
+
+    // 1. Face/crease normal discontinuities (captures box edges, architectural corners, hard edges).
+    const float3 dNx = ddx_fine(SafeN);
+    const float3 dNy = ddy_fine(SafeN);
+    const float NormalGrad = sqrt(max(dot(dNx, dNx) + dot(dNy, dNy), 0.0f));
+    const float CreaseEdge = smoothstep(0.14f / SafeThick, 0.42f / SafeThick, NormalGrad);
+
+    // 2. Geometric curvature / triangle-facet edge detection via screen-space position normal.
+    const float3 dPx = ddx_fine(WorldPosition);
+    const float3 dPy = ddy_fine(WorldPosition);
+    float3 FaceN = cross(dPx, dPy);
+    const float FaceLenSq = dot(FaceN, FaceN);
+    FaceN = (isfinite(FaceLenSq) && FaceLenSq > 1.0e-12f) ? (FaceN * rsqrt(FaceLenSq)) : SafeN;
+    const float3 dFx = ddx_fine(FaceN);
+    const float3 dFy = ddy_fine(FaceN);
+    const float FacetGrad = sqrt(max(dot(dFx, dFx) + dot(dFy, dFy), 0.0f));
+    const float FacetEdge = smoothstep(0.18f / SafeThick, 0.48f / SafeThick, FacetGrad);
+
+    return saturate(max(CreaseEdge, FacetEdge));
+#else
+    return 0.0f;
+#endif
+}
+
+// Anti-aliased tri-planar world-space wireframe grid lines so large flat/curved surfaces
+// clearly show scale and orientation during placement.
+float SL_ComputeWorldWireGrid(float3 WorldPosition, float3 WorldNormal, float GridSpacingCm, float LineThickness)
+{
+    if (!isfinite(GridSpacingCm) || GridSpacingCm <= 1.0f)
+    {
+        return 0.0f;
+    }
+
+    const float SafeThick = clamp(LineThickness, 0.4f, 4.0f);
+    const float3 SafeN = abs(WorldNormal * rsqrt(max(dot(WorldNormal, WorldNormal), 1.0e-6f)));
+    const float3 Coord = WorldPosition * rcp(GridSpacingCm);
+
+#if PIXELSHADER && !RAYHITGROUPSHADER && !RAYCALLABLESHADER
+    const float3 Deriv = max(fwidth(Coord), float3(1.0e-4f, 1.0e-4f, 1.0e-4f));
+
+    // Distance to nearest integer grid line on each world axis, normalized to screen pixels.
+    const float3 GridDist = abs(frac(Coord - 0.5f) - 0.5f) / Deriv;
+    const float LineXY = 1.0f - saturate(min(GridDist.x, GridDist.y) / SafeThick);
+    const float LineXZ = 1.0f - saturate(min(GridDist.x, GridDist.z) / SafeThick);
+    const float LineYZ = 1.0f - saturate(min(GridDist.y, GridDist.z) / SafeThick);
+
+    // Blend tri-planar grid axes by surface normal dominance so lines never stretch on slopes.
+    const float3 Weights = SafeN * SafeN;
+    const float WeightSum = max(Weights.x + Weights.y + Weights.z, 1.0e-5f);
+    const float GridMask = (LineYZ * Weights.x + LineXZ * Weights.y + LineXY * Weights.z) * rcp(WeightSum);
+
+    // Fade grid cleanly when cells become sub-pixel in the distance to prevent moire shimmer.
+    const float MaxDeriv = max(Deriv.x, max(Deriv.y, Deriv.z));
+    const float DistanceFade = 1.0f - smoothstep(0.28f, 0.65f, MaxDeriv);
+    return saturate(GridMask * DistanceFade);
+#else
+    // Derivative-free analytic fallback for RayTracing / PathTracing hit shaders.
+    const float LineWidth = clamp(0.03f * SafeThick, 0.01f, 0.12f);
+    const float3 CellDist = abs(frac(Coord - 0.5f) - 0.5f);
+    const float LineXY = 1.0f - smoothstep(LineWidth * 0.5f, LineWidth, min(CellDist.x, CellDist.y));
+    const float LineXZ = 1.0f - smoothstep(LineWidth * 0.5f, LineWidth, min(CellDist.x, CellDist.z));
+    const float LineYZ = 1.0f - smoothstep(LineWidth * 0.5f, LineWidth, min(CellDist.y, CellDist.z));
+    const float3 Weights = SafeN * SafeN;
+    const float WeightSum = max(Weights.x + Weights.y + Weights.z, 1.0e-5f);
+    return saturate((LineYZ * Weights.x + LineXZ * Weights.y + LineXY * Weights.z) * rcp(WeightSum));
+#endif
+}
+
+// Optional UV-space quad wireframe helper for meshes authored with clean quad UVs.
+float SL_EvaluateUVWireframe(float2 UV, float TilesPerUnit, float LineThickness)
+{
+    const float2 ScaledUV = UV * max(TilesPerUnit, 1.0f);
+    const float SafeThick = clamp(LineThickness, 0.4f, 4.0f);
+#if PIXELSHADER && !RAYHITGROUPSHADER && !RAYCALLABLESHADER
+    const float2 Deriv = max(fwidth(ScaledUV), float2(1.0e-4f, 1.0e-4f));
+    const float2 Dist = abs(frac(ScaledUV - 0.5f) - 0.5f) / Deriv;
+    return saturate(1.0f - min(Dist.x, Dist.y) / SafeThick);
+#else
+    const float LineWidth = clamp(0.03f * SafeThick, 0.01f, 0.12f);
+    const float2 CellDist = abs(frac(ScaledUV - 0.5f) - 0.5f);
+    return saturate(1.0f - smoothstep(LineWidth * 0.5f, LineWidth, min(CellDist.x, CellDist.y)));
+#endif
+}
+
+// Main entry point for M_Wireframe.
+// Returns EmissiveColor and writes opacity/mask to OutOpacity.
+float3 SL_EvaluateWireframe(
+    float3 WorldPosition,
+    float3 WorldNormal,
+    float3 CameraVector,
+    float3 WireColor,
+    float LineThickness,
+    float GridSpacingCm,
+    float FillOpacity,
+    out float OutOpacity)
+{
+    const float3 SafeN = WorldNormal * rsqrt(max(dot(WorldNormal, WorldNormal), 1.0e-6f));
+    const float3 SafeV = CameraVector * rsqrt(max(dot(CameraVector, CameraVector), 1.0e-6f));
+    const float NdotV = abs(dot(SafeN, SafeV));
+
+    // Crisp Fresnel silhouette outline for smooth/curved meshes (vehicles, spheres, props).
+    const float RimMask = pow(saturate(1.0f - NdotV), 2.8f) * 0.85f;
+    const float EdgeMask = SL_ComputeGeometryEdgeMask(WorldPosition, SafeN, LineThickness);
+    const float GridMask = SL_ComputeWorldWireGrid(WorldPosition, SafeN, GridSpacingCm, LineThickness * 0.85f) * 0.65f;
+
+    const float WireMask = saturate(max(EdgeMask, max(GridMask, RimMask)));
+    const float SafeFill = saturate(FillOpacity);
+
+    OutOpacity = saturate(max(WireMask, SafeFill));
+
+    // Brighten wire lines slightly for readability against both bright sky and dark terrain,
+    // while keeping emissive bounded so it never triggers harsh bloom blowout.
+    const float3 SafeColor = max(WireColor, float3(0.0f, 0.0f, 0.0f));
+    const float LineBoost = lerp(0.55f, 1.35f, WireMask);
+    return SafeColor * LineBoost;
+}
+
+// Backward-compatible alias for existing Custom Nodes calling SL_EvaluatePlacementWireframe.
+float3 SL_EvaluatePlacementWireframe(
+    float3 WorldPosition,
+    float3 WorldNormal,
+    float3 CameraVector,
+    float3 WireColor,
+    float LineThickness,
+    float GridSpacingCm,
+    float FillOpacity,
+    out float OutOpacity)
+{
+    return SL_EvaluateWireframe(
+        WorldPosition,
+        WorldNormal,
+        CameraVector,
+        WireColor,
+        LineThickness,
+        GridSpacingCm,
+        FillOpacity,
+        OutOpacity);
+}
+
+#endif
