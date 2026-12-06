@@ -1,0 +1,21 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+#ifndef SL_WEATHER_CAPTURE_CONSTANTS
+#define SL_WEATHER_CAPTURE_CONSTANTS
+// Used by C++ and HLSL. All distances are expressed in centimetres.
+#define SL_ROOF_RESOLUTION              256
+#define SL_ROOF_WIDTH_CM                9600.0f
+#define SL_ROOF_XY_SNAP_CM              300.0f
+#define SL_ROOF_Z_SNAP_CM               10240.0f
+#define SL_ROOF_DEPTH_CM                61440.0f
+#define SL_ROOF_TOP_OFFSET_CM           30720.0f
+#define SL_ROOF_BIAS_CM                 18.0f
+// A half float steps by 32 cm in this bin. Cover truncation on render-target writes.
+#define SL_ROOF_COARSE_DEPTH_CM         32768.0f
+#define SL_ROOF_COARSE_BIAS_CM          33.0f
+#define SL_ROOF_FAR_GUARD_CM            32.0f
+// Coarse cascade covering the full render distance in parallel with the near detailed capture.
+#define SL_ROOF_COARSE_RESOLUTION       512
+#define SL_ROOF_COARSE_MAX_WIDTH_CM     6553600.0f
+#define SL_ROOF_COARSE_DELTA_PACK_BIAS  1024.0f
+#define SL_ROOF_COARSE_DELTA_PACK_STRIDE 2048.0f
+#endif

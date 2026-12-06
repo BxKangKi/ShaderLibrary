@@ -1,0 +1,214 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+#ifndef RS_WEATHER_SURFACE_USH
+#define RS_WEATHER_SURFACE_USH
+#include "/Plugin/ShaderLibrary/WeatherDepth.ush"
+
+#include "/Plugin/ShaderLibrary/RainRipples.ush"
+
+float3 RS_RippleLayer(float2 WorldXY, float CellCm, float TimeSec, float Speed)
+{
+    return RS_SampleRippleLayer(WorldXY, CellCm, TimeSec, Speed, 0.42f, 0.36f, 0.44f, 1.70f);
+}
+
+// Evaluates 2-layer subtle raindrop ripples with branch early-out so distant pixels skip all math.
+float3 RS_EvaluateRainRipples(float2 GroundXY, float TimeSec, float RippleStrength)
+{
+    float2 Grad = float2(0.0f, 0.0f);
+    float Crest = 0.0f;
+    [branch] if (isfinite(RippleStrength) && RippleStrength > 0.01f)
+    {
+        const float SafeTime = isfinite(TimeSec) ? TimeSec : 0.0f;
+        const float3 L1 = RS_RippleLayer(GroundXY, 22.0f, SafeTime, 1.08f);
+        const float3 L2 = RS_RippleLayer(GroundXY + float2(7.3f, 19.1f), 34.0f, SafeTime + 0.41f, 0.84f);
+        Grad = (L1.xy * 0.52f + L2.xy * 0.36f) * RippleStrength;
+        Crest = saturate((L1.z * 0.52f + L2.z * 0.36f) * RippleStrength);
+    }
+    return float3(Grad, Crest);
+}
+
+float3 RS_WeatherRippleNormal(float3 Ground, float3 ToEye, float3 Observer,
+    float3 State, float3 PatternOffset, float3 CombinedGrid)
+{
+#if PIXELSHADER && !RAYHITGROUPSHADER && !RAYCALLABLESHADER
+    float3 SurfaceN = cross(ddx_fine(Ground), ddy_fine(Ground));
+    const float NLenSq = dot(SurfaceN, SurfaceN);
+    SurfaceN = (isfinite(NLenSq) && NLenSq > 1.0e-12f) ? (SurfaceN * rsqrt(NLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    if (dot(SurfaceN, ToEye) < 0.0f) SurfaceN = -SurfaceN;
+#else
+    float3 SurfaceN = float3(0.0f, 0.0f, 1.0f);
+#endif
+
+    // Only level micro-jitter on genuinely flat horizontal surfaces (N.z > 0.97).
+    // Never flatten sloped terrain hills into horizontal mirrors.
+    const float FlatLevelBlend = smoothstep(0.97f, 0.995f, SurfaceN.z);
+    SurfaceN = lerp(SurfaceN, float3(0.0f, 0.0f, 1.0f), FlatLevelBlend);
+    SurfaceN *= rsqrt(max(dot(SurfaceN, SurfaceN), 1.0e-6f));
+
+    float3 WorldN = SurfaceN;
+    [branch] if (CombinedGrid.z <= -1.5f && isfinite(State.x) && State.x > 0.001f
+        && isfinite(CombinedGrid.y) && CombinedGrid.y > 0.005f)
+    {
+        const float3 Diff = Ground - Observer;
+        const float DistSq = dot(Diff, Diff);
+        [branch] if (DistSq < 1822500.0f)
+        {
+            const float Distance = sqrt(max(DistSq, 0.0f));
+            const float RippleFade = (1.0f - smoothstep(450.0f, 1350.0f, Distance)) * smoothstep(0.90f, 0.98f, SurfaceN.z);
+            const float WetNorm = smoothstep(0.0f, 1.0f, saturate(State.x));
+            const float RippleStrength = saturate(CombinedGrid.y) * WetNorm * RippleFade;
+            [branch] if (RippleStrength > 0.01f)
+            {
+                const float3 Ripple = RS_EvaluateRainRipples(Ground.xy, PatternOffset.z, RippleStrength);
+                WorldN.xy -= SurfaceN.z * 0.10f * Ripple.xy;
+                WorldN *= rsqrt(max(dot(WorldN, WorldN), 1.0e-6f));
+            }
+        }
+    }
+
+    // UE projects decal normal (x,y,z) along local (+Z,+Y,-X). GetWorldDownQuat()
+    // aligns those axes with world (+X,+Y,+Z), so these components already match
+    // M_WeatherDecal's Normal pin, including on inclined receivers.
+    return WorldN;
+}
+
+// Deferred Decal surface weather entry point (M_WeatherDecal — Roughness + Opacity only, static roof mask only).
+// Returns Surface Roughness directly and writes opacity to OutOpacity.
+float RS_WeatherSurface(float3 Ground, float3 ToEye, float3 Grid, float3 Observer,
+    float3 State, float3 Map, float3 PatternOffset, float3 HistoryGrid, float3 CombinedGrid, Texture2D Roof,
+    SamplerState RoofSampler, Texture2D History, SamplerState HistorySampler,
+    out float OutOpacity)
+{
+    OutOpacity = 0.0f;
+
+    // Early out when weather stock is zero or depth capture is not yet ready (prevents frame-0 flash).
+    if (CombinedGrid.z > -1.5f || (State.x <= 0.001f && State.y <= 0.001f)) return 1.0f;
+
+    // Global ocean underwater exclusion: PatternOffset.x > 0.5 means ocean active, PatternOffset.y is ocean local Z.
+    if (PatternOffset.x > 0.5f && Ground.z <= PatternOffset.y + 2.0f) return 1.0f;
+
+    const float3 SafeToEye = ToEye * rsqrt(max(dot(ToEye, ToEye), 1.0e-6f));
+#if PIXELSHADER && !RAYHITGROUPSHADER && !RAYCALLABLESHADER
+    const float3 dGroundX = ddx_fine(Ground);
+    const float3 dGroundY = ddy_fine(Ground);
+    float3 N = cross(dGroundX, dGroundY);
+    const float NLenSq = dot(N, N);
+    N = (isfinite(NLenSq) && NLenSq > 1.0e-20f) ? (N * rsqrt(NLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    if (dot(N, SafeToEye) < 0.0f) N = -N;
+#else
+    float3 N = float3(0.0f, 0.0f, 1.0f);
+#endif
+
+    // Only flatten micro-jitter on genuinely flat floors; preserve true terrain hillside curvature.
+    const float FlatBlend = smoothstep(0.97f, 0.995f, N.z);
+    N = lerp(N, float3(0.0f, 0.0f, 1.0f), FlatBlend);
+    N *= rsqrt(max(dot(N, N), 1.0e-6f));
+    const float Facing = N.z;
+    const float Slope = smoothstep(0.68f, 0.92f, Facing);
+    if (Slope <= 0.0f) return 1.0f;
+
+    const float Distance = length(Ground - Observer);
+    const float Radius = max(State.z, 1.0f);
+    // Wide smooth transition between masked near/mid field and far-distance decal falloff.
+    const float Edge = 1.0f - smoothstep(0.42f, 0.98f, Distance * rcp(Radius));
+    if (Edge <= 0.0f) return 1.0f;
+
+#if PIXELSHADER && !RAYHITGROUPSHADER && !RAYCALLABLESHADER
+    // Suppress depth-discontinuity artifacts along distant terrain ridges/silhouettes where
+    // ddx_fine/ddy_fine jumps across non-coplanar geometry and produces invalid normals.
+    const float PixelWorldSpan = max(length(dGroundX), length(dGroundY));
+    const float MaxCoplanarSpan = max(35.0f, Distance * 0.025f);
+    const float SilhouetteGuard = 1.0f - smoothstep(MaxCoplanarSpan, MaxCoplanarSpan * 2.5f, PixelWorldSpan);
+    if (SilhouetteGuard <= 0.001f) return 1.0f;
+#else
+    const float SilhouetteGuard = 1.0f;
+#endif
+
+    const float3 DeltaFromGrid = Ground - Grid;
+    // The slope cutoff above guarantees a nonzero N.z for upward-facing receivers.
+    const float2 SurfaceSlope = -N.xy / N.z;
+    const float CoarseWidth = HistoryGrid.z;
+    float3 CoarseDeltaFromGrid = DeltaFromGrid;
+    if (CoarseWidth > Map.y + 1.0f && isfinite(CombinedGrid.x) && CombinedGrid.x >= 0.0f)
+    {
+        const float Packed = CombinedGrid.x;
+        const float EncX = floor(Packed / SL_ROOF_COARSE_DELTA_PACK_STRIDE);
+        const float EncY = Packed - EncX * SL_ROOF_COARSE_DELTA_PACK_STRIDE;
+        const float2 CoarseOffsetXY = float2(
+            (EncX - SL_ROOF_COARSE_DELTA_PACK_BIAS) * SL_ROOF_XY_SNAP_CM,
+            (EncY - SL_ROOF_COARSE_DELTA_PACK_BIAS) * SL_ROOF_XY_SNAP_CM);
+        CoarseDeltaFromGrid = float3(DeltaFromGrid.xy - CoarseOffsetXY, DeltaFromGrid.z);
+    }
+    const float Exposure = RS_WeatherExposureDual(DeltaFromGrid, CoarseDeltaFromGrid, SurfaceSlope,
+        Map.x, Map.y, CoarseWidth, HistoryGrid.x, HistoryGrid.y, Map.z, Roof, History);
+
+    const float2 Stocks = State.xy * Exposure;
+    const float RawWet = saturate(Stocks.x);
+    const float RawSnow = saturate(Stocks.y);
+
+    // Organic 2-octave world-space dissolve noise so rain puddles evaporate and snow
+    // melts in natural irregular patches rather than fading uniformly all at once.
+    float EvapNoise = 0.5f;
+    [branch] if ((RawWet > 0.001f && RawWet < 0.999f) || (RawSnow > 0.001f && RawSnow < 0.999f))
+    {
+        const float2 P1 = Ground.xy * 0.0055f; // ~1.8 m macro patches
+        const float2 I1 = floor(P1);
+        const float2 F1 = frac(P1);
+        const float2 U1 = F1 * F1 * (3.0f - 2.0f * F1);
+        const float N1 = lerp(
+            lerp(RS_RippleHash2(I1).x, RS_RippleHash2(I1 + float2(1.0f, 0.0f)).x, U1.x),
+            lerp(RS_RippleHash2(I1 + float2(0.0f, 1.0f)).x, RS_RippleHash2(I1 + float2(1.0f, 1.0f)).x, U1.x),
+            U1.y);
+
+        const float2 P2 = Ground.xy * 0.019f + float2(13.7f, 7.1f); // ~0.52 m breakup detail
+        const float2 I2 = floor(P2);
+        const float2 F2 = frac(P2);
+        const float2 U2 = F2 * F2 * (3.0f - 2.0f * F2);
+        const float N2 = lerp(
+            lerp(RS_RippleHash2(I2).y, RS_RippleHash2(I2 + float2(1.0f, 0.0f)).y, U2.x),
+            lerp(RS_RippleHash2(I2 + float2(0.0f, 1.0f)).y, RS_RippleHash2(I2 + float2(1.0f, 1.0f)).y, U2.x),
+            U2.y);
+
+        EvapNoise = saturate(N1 * 0.68f + N2 * 0.32f);
+    }
+
+    const float WetNorm = (RawWet <= 0.001f) ? 0.0f
+        : ((RawWet >= 0.999f) ? 1.0f : smoothstep(EvapNoise * 0.62f, EvapNoise * 0.62f + 0.38f, RawWet));
+    const float SnowNorm = (RawSnow <= 0.001f) ? 0.0f
+        : ((RawSnow >= 0.999f) ? 1.0f : smoothstep(EvapNoise * 0.70f, EvapNoise * 0.70f + 0.30f, RawSnow));
+
+    // Distance-culled, softer raindrop ripples (skipped completely beyond 13.5 m or when disabled).
+    float RippleCrest = 0.0f;
+    [branch] if (Distance < 1350.0f && CombinedGrid.y > 0.005f)
+    {
+        const float ActiveRain = saturate(CombinedGrid.y) * WetNorm * Exposure;
+        const float RippleFade = (1.0f - smoothstep(450.0f, 1350.0f, Distance)) * smoothstep(0.90f, 0.98f, Facing);
+        const float RippleStrength = ActiveRain * RippleFade;
+        [branch] if (RippleStrength > 0.01f)
+        {
+            RippleCrest = RS_EvaluateRainRipples(Ground.xy, PatternOffset.z, RippleStrength).z;
+        }
+    }
+
+    // Separate flat standing puddles (N.z > 0.96) from sloped terrain dampness so hills never
+    // become mirror-smooth specular fireballs that trigger blinding HDR bloom.
+    const float FlatPuddleMask = smoothstep(0.955f, 0.99f, Facing);
+    const float NdotV = saturate(dot(N, SafeToEye));
+    const float GrazingFactor = 1.0f - smoothstep(0.08f, 0.45f, NdotV);
+
+    // Minimum roughness: ~0.18 on flat puddles, ~0.36 on sloped terrain, raised further at grazing angles.
+    const float MinWetRoughness = lerp(0.36f, 0.18f, FlatPuddleMask);
+    const float BaseWetRoughness = lerp(0.62f, MinWetRoughness, WetNorm);
+    const float WetRoughness = saturate(BaseWetRoughness + RippleCrest * 0.18f + GrazingFactor * 0.24f);
+
+    // Taper wet film authority on sloped terrain and grazing angles so terrain keeps its natural shading.
+    const float WetOpacityScale = lerp(0.62f, 0.92f, FlatPuddleMask) * lerp(1.0f, 0.45f, GrazingFactor);
+    const float Film = Slope * WetNorm * WetOpacityScale;
+    const float Powder = Slope * SnowNorm;
+
+    const float Alpha = Powder + Film * (1.0f - Powder);
+    const float SnowShare = Powder * rcp(max(Alpha, 1.0e-5f));
+    OutOpacity = saturate(Alpha + RippleCrest * 0.10f * (1.0f - Powder)) * Edge * SilhouetteGuard;
+    return lerp(WetRoughness, 0.88f, SnowShare);
+}
+
+#endif

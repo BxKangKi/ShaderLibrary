@@ -1,0 +1,66 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+#ifndef SL_RAIN_RIPPLES_USH
+#define SL_RAIN_RIPPLES_USH
+
+// Periodic 2D hash exclusively for concentric raindrop ripple centers & timing.
+float2 RS_RippleHash2(float2 Cell)
+{
+    float3 P = frac(float3(Cell.xyx) * float3(0.1031f, 0.1030f, 0.0973f));
+    P += dot(P, P.yzx + 33.33f);
+    return frac((P.xx + P.yz) * P.zy);
+}
+
+// Compact, softer, sparser concentric raindrop ripple layer (reduced size, frequency & sharpness).
+// Returns float3(dH/dx, dH/dy, crestIntensity) for subtle 3D normal perturbation and roughness modulation.
+float3 RS_SampleRippleLayer(float2 WorldXY, float CellCm, float TimeSec, float Speed,
+    float DropProbability, float MaxDistSq, float MaxRingRadius, float EdgeFade)
+{
+    const float2 Scaled = WorldXY * rcp(max(CellCm, 1.0f));
+    const float2 BaseCell = floor(Scaled);
+    const float2 LocalUV = frac(Scaled);
+    const float TimePhase = TimeSec * Speed;
+
+    // Centers lie in [0.22, 0.78] and reach at most 0.62 cells. The neighbor
+    // across the farther edge is at least 0.72 cells away on that axis.
+    const float2 FirstOffset = step(0.5f, LocalUV) - 1.0f;
+    float2 Grad = float2(0.0f, 0.0f);
+    float Crest = 0.0f;
+
+    [unroll] for (int dy = 0; dy < 2; ++dy)
+    {
+        [unroll] for (int dx = 0; dx < 2; ++dx)
+        {
+            const float2 Offset = FirstOffset + float2(dx, dy);
+            const float2 Neighbor = BaseCell + Offset;
+            const float2 H = RS_RippleHash2(Neighbor);
+            if (H.y > DropProbability) continue; // Sparser natural raindrop frequency.
+            const float Cycle = TimePhase + H.x * 6.2831f;
+            const float Phase = frac(Cycle);
+            const float2 CycleSeed = RS_RippleHash2(Neighbor + floor(Cycle) * 17.13f);
+            const float2 Center = Offset + 0.22f + 0.56f * CycleSeed;
+            const float2 Diff = LocalUV - Center;
+            const float DistSq = dot(Diff, Diff);
+            if (DistSq > MaxDistSq) continue;
+            const float Dist = sqrt(max(DistSq, 1.0e-8f));
+
+            const float RingRadius = Phase * MaxRingRadius;
+            const float Delta = Dist - RingRadius;
+            const float Envelope = smoothstep(0.0f, 0.10f, Phase) * (1.0f - smoothstep(0.38f, 1.0f, Phase));
+            const float SoftBand = exp2(-abs(Delta) * 15.869645f) * saturate(1.0f - Dist * EdgeFade); // 11 * log2(e)
+            float SinW, CosW;
+            sincos(Delta * 22.0f, SinW, CosW);
+            const float Weight = Envelope * SoftBand;
+            const float Wave = SinW * Weight;
+            const float dWave = CosW * Weight;
+            const float AbsWave = saturate(abs(Wave) * 1.15f);
+            const float SoftCrest = AbsWave * pow(max(AbsWave, 1.0e-5f), 0.15f);
+
+            const float2 Dir = Diff * rcp(max(Dist, 1.0e-4f));
+            Grad += Dir * dWave;
+            Crest = max(Crest, SoftCrest);
+        }
+    }
+    return float3(Grad, saturate(Crest));
+}
+
+#endif

@@ -1,0 +1,213 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+#ifndef SHADERLIBRARY_POSTPROCESS_HLSL
+#define SHADERLIBRARY_POSTPROCESS_HLSL
+
+// Explicit scene input keeps the compiler dependency visible on every RHI.
+float3 RS_WeatherPostProcessScene(float3 Scene, float WeatherMode, float Precipitation)
+{
+    const float3 SafeScene = all(isfinite(Scene)) ? max(Scene, 0.0f) : float3(0.0f, 0.0f, 0.0f);
+    const float Coverage = isfinite(Precipitation) ? saturate(Precipitation) : 0.0f;
+    [branch] if (Coverage <= 0.001f) return SafeScene;
+    // Preserve HDR exposure and highlights while tinting the existing scene.
+    const float Luma = dot(SafeScene, float3(0.2126f, 0.7152f, 0.0722f));
+    const float3 Wet = SafeScene * float3(0.86f, 0.90f, 0.96f);
+    const float3 Snow = lerp(SafeScene, Luma * float3(0.94f, 0.97f, 1.0f), 0.35f);
+    const float SafeMode = isfinite(WeatherMode) ? saturate(WeatherMode) : 0.0f;
+    return lerp(SafeScene, lerp(Wet, Snow, SafeMode), Coverage);
+}
+
+// Entry point used by PP_Weather. Cel shading is not part of this pass.
+float3 RS_WeatherPostProcess(float2 UV, float WeatherMode, float Precipitation, float Time)
+{
+#if defined(NEEDS_SCENE_TEXTURES) && NEEDS_SCENE_TEXTURES && (FEATURE_LEVEL >= FEATURE_LEVEL_SM5) && !SHADING_PATH_MOBILE
+    const float2 SceneUV = ClampSceneTextureUV(ViewportUVToSceneTextureUV(saturate(UV), 14), 14);
+    const float3 Scene = SceneTextureLookup(SceneUV, 14, false).rgb;
+#else
+    const float3 Scene = float3(0.0f, 0.0f, 0.0f);
+#endif
+    return RS_WeatherPostProcessScene(Scene, WeatherMode, Precipitation);
+}
+
+// -----------------------------------------------------------------------------
+// Global Distance Horizon Fog Post-Process
+// Smoothly fades distant world geometry into the horizon fog color as it
+// approaches MaxRenderDistanceCm so meshes and Opaque water never pop or rely
+// on dithered Masked fade-outs, while keeping the Skybox/Clouds/Sun/Moon crisp.
+// -----------------------------------------------------------------------------
+// FogRange: float3(MaxDistanceCm, FogStartCm, FogEndCm) driven by MPC vector parameter "DistanceFogRange".
+// If FogStart/FogEnd are authored as normalized 0..1 fractions instead of cm, they are automatically scaled by MaxDistanceCm.
+// AtmosIlluminance: Connect UE's SkyAtmosphereLightIlluminanceOnGround node directly
+// (used by MPP_DistanceHorizonFog / MF_DistanceHorizonFog; pass negative values when unconnected to rely solely on FogColor).
+float3 EvaluateDistanceHorizonFog(
+    FMaterialPixelParameters Parameters,
+    float4 FogColor,
+    float3 FogRange,
+    float FogExponent,
+    float3 AtmosIlluminance)
+{
+#if defined(NEEDS_SCENE_TEXTURES) && NEEDS_SCENE_TEXTURES && (FEATURE_LEVEL >= FEATURE_LEVEL_SM5) && !SHADING_PATH_MOBILE
+    const float2 ColorUV = GetDefaultSceneTextureUV(Parameters, 14); // PPI_PostProcessInput0
+    const float2 DepthUV = GetDefaultSceneTextureUV(Parameters, 1);  // PPI_SceneDepth
+    const float3 RawSceneColor = SceneTextureLookup(ColorUV, 14, false).rgb;
+    const bool bFiniteSceneColor = all(isfinite(RawSceneColor));
+    const float SceneDepth = SceneTextureLookup(DepthUV, 1, false).r;
+
+    // Explicit underwater/disabled sentinel: FogRange.x < 0 or FogColor.a <= 0.001 bypasses
+    // distance fog completely so underwater optics always take strict priority even if FogColor.a
+    // is not wired separately in the Material Graph.
+    const float FogOpacity = isfinite(FogColor.a) ? saturate(FogColor.a) : 1.0f;
+    if ((isfinite(FogRange.x) && FogRange.x < 0.0f) || FogOpacity <= 0.001f)
+    {
+        return bFiniteSceneColor ? max(RawSceneColor, 0.0f) : float3(0.0f, 0.0f, 0.0f);
+    }
+
+    const float SafeMaxDist = (isfinite(FogRange.x) && FogRange.x > 1000.0f)
+        ? FogRange.x : 51200.0f;
+
+    float3 SafeFogColor = all(isfinite(FogColor.rgb)) ? max(FogColor.rgb, 0.0f) : float3(0.62f, 0.76f, 0.92f);
+
+    // Compute normalized world-space view ray for every pixel so distance fog can match
+    // directional Rayleigh/Mie scattering (sunsets, sunrises, twilight, and clear day/night).
+    const float3 NegCam = -Parameters.CameraVector;
+    const float RayLenSq = dot(NegCam, NegCam);
+    float3 ViewRay = ResolvedView.ViewForward;
+    if (isfinite(RayLenSq) && RayLenSq > 1.0e-8f)
+    {
+        const float3 RayDir = NegCam * rsqrt(RayLenSq);
+        ViewRay = (dot(RayDir, ResolvedView.ViewForward) >= 0.0f) ? RayDir : (-RayDir);
+    }
+
+    // Synchronize day/night horizon fog brightness and sunset/sunrise chromaticity with
+    // SkyAtmosphere using the uniform SkyAtmosphereLightIlluminanceOnGround input.
+    const bool bHasAtmosIlluminance =
+        all(isfinite(AtmosIlluminance))
+        && AtmosIlluminance.x >= 0.0f && AtmosIlluminance.y >= 0.0f && AtmosIlluminance.z >= 0.0f;
+    float AtmosDayScale = 1.0f;
+    float3 AtmosWarmTint = float3(1.0f, 0.56f, 0.26f);
+    if (bHasAtmosIlluminance)
+    {
+        const float AtmosEnergy = dot(AtmosIlluminance, float3(0.2126f, 0.7152f, 0.0722f));
+        AtmosDayScale = smoothstep(0.002f, 0.22f, AtmosEnergy);
+        const float3 NightFloorColor = float3(0.0016f, 0.0024f, 0.0048f);
+        SafeFogColor = lerp(min(SafeFogColor, NightFloorColor), SafeFogColor, AtmosDayScale);
+        if (AtmosEnergy > 0.001f)
+        {
+            const float3 NormalizedAtmos = AtmosIlluminance * rcp(max(AtmosEnergy, 0.001f));
+            AtmosWarmTint = clamp(NormalizedAtmos, float3(0.25f, 0.15f, 0.08f), float3(2.2f, 1.35f, 0.95f));
+        }
+    }
+
+    // Directional sunset / sunrise / twilight horizon scattering using the primary atmosphere sun.
+    float3 HorizonFogColor = SafeFogColor;
+    const float3 RawSunDir = ResolvedView.AtmosphereLightDirection[0].xyz;
+    const float SunLenSq = dot(RawSunDir, RawSunDir);
+    if (all(isfinite(RawSunDir)) && SunLenSq > 1.0e-6f)
+    {
+        const float3 SunDir = RawSunDir * rsqrt(SunLenSq);
+        const float SunElev = SunDir.z;
+        const float SunDot = saturate(dot(ViewRay, SunDir));
+
+        // Sunset / sunrise window peaks as the sun approaches the horizon (-8 deg .. +18 deg).
+        const float GoldenBell = smoothstep(-0.14f, 0.02f, SunElev) * (1.0f - smoothstep(0.06f, 0.34f, SunElev));
+        const float TwilightBell = smoothstep(-0.24f, -0.05f, SunElev) * (1.0f - smoothstep(-0.02f, 0.10f, SunElev));
+        const float BaseLuma = max(dot(SafeFogColor, float3(0.2126f, 0.7152f, 0.0722f)), 0.003f);
+
+        // Broad atmospheric horizon glow + tighter Mie forward-scattering aureole near the sun azimuth.
+        const float WideScatter = pow(max(SunDot, 0.0f), 2.5f);
+        const float CoreScatter = pow(max(SunDot, 0.0f), 14.0f);
+        const float AntiSolar = pow(max(1.0f - SunDot, 0.0f), 2.0f);
+
+        const float3 WarmBand = lerp(float3(1.18f, 0.56f, 0.28f), AtmosWarmTint * float3(1.22f, 0.78f, 0.44f), bHasAtmosIlluminance ? 0.55f : 0.0f);
+        const float3 SolarGlow = float3(1.55f, 0.84f, 0.38f);
+        const float3 DuskAntiColor = float3(0.42f, 0.44f, 0.68f);
+        const float3 TwilightColor = float3(0.28f, 0.24f, 0.48f);
+
+        // Preserve base exposure energy so auto-exposure stays stable while shifting hue naturally.
+        float3 DirectionalSunset = lerp(SafeFogColor, BaseLuma * DuskAntiColor, AntiSolar * 0.45f);
+        DirectionalSunset = lerp(DirectionalSunset, BaseLuma * WarmBand, saturate(0.22f + WideScatter * 0.78f));
+        DirectionalSunset += BaseLuma * SolarGlow * (CoreScatter * 0.65f);
+
+        HorizonFogColor = lerp(HorizonFogColor, DirectionalSunset, GoldenBell * saturate(AtmosDayScale + 0.25f));
+        HorizonFogColor = lerp(
+            HorizonFogColor,
+            lerp(HorizonFogColor, BaseLuma * TwilightColor, 0.55f) + BaseLuma * float3(0.85f, 0.38f, 0.26f) * (WideScatter * 0.45f),
+            TwilightBell * 0.75f);
+    }
+
+    // Sanitize NaN/Inf scene pixels into HorizonFogColor so corrupted distant radiance never
+    // punches pitch-black silhouettes through horizon fog.
+    const float3 SceneColor = bFiniteSceneColor ? max(RawSceneColor, 0.0f) : HorizonFogColor;
+
+    // Classify sky strictly by SceneDepth beyond the ocean mesh's maximum diagonal extent
+    // (ocean radius = 1.35 * SafeMaxDist => corner = 1.91 * SafeMaxDist, while SM_Skybox >= max(2200000, 2.6 * SafeMaxDist)).
+    // Do NOT test PPI_ShadingModelID.r < 0.5f: in UE5 SceneTextureLookup(23) returns GetShadingModelColor(),
+    // whose red channel is 0.1 for BOTH MSM_DefaultLit and MSM_SingleLayerWater, misclassifying distant ocean
+    // pixels as sky and letting dark water leak through behind the horizon fog.
+    const float SkyDepthThreshold = max(1900000.0f, SafeMaxDist * 2.25f);
+    const bool bIsSkyPixel =
+        !isfinite(SceneDepth)
+        || SceneDepth <= 0.0f
+        || SceneDepth >= SkyDepthThreshold;
+
+    // Keep SkyAtmosphere's real sunset, sunrise, clouds, sun disk, and moon vibrant above the horizon.
+    // At and below the horizon (ViewRay.z <= 0), fill 100% with HorizonFogColor so no dark water or
+    // below-horizon void can ever bleed through behind the distance fog.
+    [branch] if (bIsSkyPixel)
+    {
+        const float HorizonFadeHeight = 0.055f;
+        const float SkyElev = saturate(ViewRay.z * rcp(HorizonFadeHeight));
+        const float SmoothElev = SkyElev * SkyElev * (3.0f - 2.0f * SkyElev);
+        const float BelowHorizonFill = saturate((0.006f - ViewRay.z) * 250.0f);
+        const float HorizonAlpha = max(pow(max(1.0f - SmoothElev, 0.0f), 2.2f) * 0.88f, BelowHorizonFill);
+        const float3 SkyOut = lerp(SceneColor, HorizonFogColor, HorizonAlpha * FogOpacity);
+        return all(isfinite(SkyOut)) ? max(SkyOut, 0.0f) : HorizonFogColor;
+    }
+
+    float FogStart = (isfinite(FogRange.y) && FogRange.y > 0.0f) ? FogRange.y : (SafeMaxDist * 0.72f);
+    float FogEnd   = (isfinite(FogRange.z) && FogRange.z > 0.0f) ? FogRange.z : (SafeMaxDist * 0.96f);
+    if (FogStart <= 1.0f && FogEnd <= 1.0f)
+    {
+        FogStart = SafeMaxDist * clamp(FogStart, 0.05f, 0.95f);
+        FogEnd   = SafeMaxDist * clamp(FogEnd, 0.10f, 1.0f);
+    }
+    FogEnd = max(FogEnd, FogStart + 1.0f);
+
+    const float ExpPow = clamp(isfinite(FogExponent) ? FogExponent : 1.6f, 0.25f, 6.0f);
+    const float RawFactor = saturate((SceneDepth - FogStart) * rcp(max(FogEnd - FogStart, 1.0f)));
+    const float SmoothFactor = max(RawFactor * RawFactor * (3.0f - 2.0f * RawFactor), 0.0f);
+    const float FogAlpha = pow(SmoothFactor, ExpPow);
+
+    const float3 FogOut = lerp(SceneColor, HorizonFogColor, FogAlpha * FogOpacity);
+    return all(isfinite(FogOut)) ? max(FogOut, 0.0f) : HorizonFogColor;
+#else
+    return float3(0.0f, 0.0f, 0.0f);
+#endif
+}
+
+float3 EvaluateDistanceHorizonFog(
+    FMaterialPixelParameters Parameters,
+    float4 FogColor,
+    float3 FogRange,
+    float FogExponent)
+{
+    return EvaluateDistanceHorizonFog(Parameters, FogColor, FogRange, FogExponent, float3(-1.0f, -1.0f, -1.0f));
+}
+
+float3 EvaluateDistanceHorizonFog(
+    FMaterialPixelParameters Parameters,
+    float4 FogColor,
+    float3 FogRange,
+    float3 AtmosIlluminance)
+{
+    return EvaluateDistanceHorizonFog(Parameters, FogColor, FogRange, 1.6f, AtmosIlluminance);
+}
+
+float3 EvaluateDistanceHorizonFog(
+    FMaterialPixelParameters Parameters,
+    float4 FogColor,
+    float3 FogRange)
+{
+    return EvaluateDistanceHorizonFog(Parameters, FogColor, FogRange, 1.6f, float3(-1.0f, -1.0f, -1.0f));
+}
+
+#endif

@@ -1,0 +1,68 @@
+#ifndef NIAGARA_HLSL
+#define NIAGARA_HLSL
+
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+// Niagara.ush
+#pragma once
+
+// /Plugin/ShaderLibrary/Niagara.hlsl
+
+float2 RS_UnclampedRainUV(float3 POSITION, float4x4 MATRIX_VAR)
+{
+    const float3 toPos = MATRIX_VAR[0].xyz - POSITION;
+
+    // Ortho half sizes (guarded against zero width/aspect).
+    const float width = max(abs(MATRIX_VAR[0].w), 1.0e-4f);
+    const float aspect = max(abs(MATRIX_VAR[1].w), 1.0e-4f);
+    const float invHalfW = rcp(width * 0.5f);
+    const float invHalfH = rcp((width * rcp(aspect)) * 0.5f);
+
+    // Project to capture camera's local axes
+    const float localX = dot(toPos, MATRIX_VAR[1].xyz);
+    const float localY = dot(toPos, MATRIX_VAR[2].xyz);
+
+    // Normalize to [-half, half] => [0,1]
+    const float u = 0.5f + (localX * invHalfW) * 0.5f;
+    const float v = 0.5f + (localY * invHalfH) * 0.5f;
+
+    return float2(1.0f - u, v);
+}
+
+float2 WorldToUV(float3 Position, float4x4 Matrix)
+{
+    return saturate(RS_UnclampedRainUV(Position, Matrix));
+}
+
+#include "/Plugin/ShaderLibrary/WeatherDepth.ush"
+
+bool DepthCheck(float4 SampleDepth, float ParticleDepth)
+{
+    return RS_IsCeilingDepth(SampleDepth.r, SL_ROOF_DEPTH_CM) &&
+        ParticleDepth > SampleDepth.r + RS_CeilingBias(SampleDepth.r, SL_ROOF_BIAS_CM);
+}
+
+// The authored DepthCollision graph carries one float between its projection and
+// sample nodes. Positive values are receiver depths for the top-down capture.
+// A negative value identifies an explicitly upward-facing custom capture.
+void RS_RainRoofProject(float3 Position, float4x4 M, out float2 UV, out float ReceiverZ)
+{
+    const float2 Projected = RS_UnclampedRainUV(Position, M);
+    UV = saturate(Projected);
+    ReceiverZ = 0.0f;
+    if (any(Projected < 0.0f) || any(Projected >= 1.0f)) return;
+
+    const float3 Forward = cross(M[1].xyz, M[2].xyz);
+    const float Distance = dot(Position - M[0].xyz, Forward);
+    ReceiverZ = Forward.z > 0.0f ? -(max(Distance + SL_ROOF_BIAS_CM, 0.0f) + 1.0f) : max(Distance, 0.0f);
+}
+
+bool RS_RainRoofBlocked(float4 Roof, float ReceiverZ)
+{
+    if (ReceiverZ < 0.0f)
+    {
+        // Upward-facing custom captures measure positive distance to the ceiling.
+        return RS_IsCeilingDepth(Roof.r, 6000.0f) && Roof.r > -ReceiverZ - 1.0f;
+    }
+    return DepthCheck(Roof, ReceiverZ);
+}
+#endif

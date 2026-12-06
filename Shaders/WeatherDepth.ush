@@ -1,0 +1,147 @@
+#ifndef RS_WEATHER_DEPTH_USH
+#define RS_WEATHER_DEPTH_USH
+#include "/Plugin/ShaderLibrary/WeatherCaptureConstants.ush"
+
+// The downward orthographic view has right = +Y and up = +X.
+float2 RS_CeilingUV(float2 OffsetXY, float InvWidth)
+{
+    return 0.5f + float2(OffsetXY.y, -OffsetXY.x) * InvWidth;
+}
+
+bool RS_IsCeilingDepth(float Depth, float FarCm)
+{
+    return isfinite(Depth) && Depth > 0.0f && Depth < FarCm - SL_ROOF_FAR_GUARD_CM;
+}
+
+float RS_CeilingBias(float Depth, float Bias)
+{
+    // R16F spacing above 32768 cm is 32 cm. A target write may truncate.
+    return Depth >= SL_ROOF_COARSE_DEPTH_CM ? max(Bias, SL_ROOF_COARSE_BIAS_CM) : Bias;
+}
+
+float RS_CeilingBlocks(float Depth, float ReceiverZ, float FarCm, float CaptureTopZ, float Bias)
+{
+    return RS_IsCeilingDepth(Depth, FarCm) &&
+        ReceiverZ < CaptureTopZ - Depth - RS_CeilingBias(Depth, Bias) ? 1.0f : 0.0f;
+}
+#endif
+
+// Only material consumers need the texture operations. Niagara's CPU VM also includes this file.
+#if defined(RS_WEATHER_SURFACE_USH) || defined(SL_WATER_SURFACE_HLSL)
+#ifndef RS_WEATHER_FILTER_USH
+#define RS_WEATHER_FILTER_USH
+
+float RS_WeatherCoveredSample(float3 Receiver, float2 SurfaceSlope, float Resolution, float Width,
+    float FarCm, float CaptureTopZ, float Bias, Texture2D Roof, out float OutBorderDist)
+{
+    OutBorderDist = 0.0f;
+    uint SizeX = 0u, SizeY = 0u;
+    Roof.GetDimensions(SizeX, SizeY);
+    if (Width <= 0.0f || Resolution < 1.0f || SizeX != (uint)Resolution || SizeY != (uint)Resolution)
+    {
+        return 0.0f;
+    }
+    const float2 UV = RS_CeilingUV(Receiver.xy, rcp(Width));
+    if (any(UV < 0.0f) || any(UV >= 1.0f))
+    {
+        return 0.0f;
+    }
+
+    const float2 Pixel = UV * Resolution - 0.5f;
+    const int2 Base = (int2)floor(Pixel);
+    const float2 Fraction = frac(Pixel);
+    const float2 HeightPerTexel = float2(SurfaceSlope.y, -SurfaceSlope.x) * (Width / Resolution);
+    float Covered = 0.0f;
+    [unroll] for (int Y = 0; Y < 2; ++Y)
+    {
+        [unroll] for (int X = 0; X < 2; ++X)
+        {
+            const int2 Corner = int2(X, Y);
+            const int2 Texel = Base + Corner;
+            if (all(Texel >= 0) && all(Texel < (int)Resolution))
+            {
+                // Compare individual depths before filtering. For a sloped deck the
+                // corresponding point on the receiver plane is at this texel center.
+                const float ReceiverZ = Receiver.z + dot(float2(Corner) - Fraction, HeightPerTexel);
+                const float Depth = Roof.Load(int3(Texel, 0)).r;
+                const float2 Weight = lerp(1.0f - Fraction, Fraction, float2(Corner));
+                Covered += Weight.x * Weight.y * RS_CeilingBlocks(Depth, ReceiverZ, FarCm, CaptureTopZ, Bias);
+            }
+        }
+    }
+    OutBorderDist = min(min(UV.x, 1.0f - UV.x), min(UV.y, 1.0f - UV.y));
+    return saturate(Covered);
+}
+
+float RS_WeatherExposure(float3 Receiver, float2 SurfaceSlope, float Resolution, float Width,
+    float FarCm, float CaptureTopZ, float Bias, Texture2D Roof)
+{
+    float BorderDist = 0.0f;
+    const float Covered = RS_WeatherCoveredSample(Receiver, SurfaceSlope, Resolution, Width,
+        FarCm, CaptureTopZ, Bias, Roof, BorderDist);
+    // Wide smooth transition between roof masking and far-distance unmasked surface (~24 m border).
+    const float MaskWeight = smoothstep(0.0f, 0.25f, BorderDist);
+    return saturate(1.0f - Covered * MaskWeight);
+}
+
+// Dual-cascade ceiling exposure: high-detail near capture around the observer seamlessly blended
+// into a coarse full-render-distance capture so interiors/overhangs stay masked at any render distance.
+float RS_WeatherExposureDual(float3 NearReceiver, float3 CoarseReceiver, float2 SurfaceSlope,
+    float NearResolution, float NearWidth, float CoarseWidth,
+    float FarCm, float CaptureTopZ, float Bias, Texture2D NearRoof, Texture2D CoarseRoof)
+{
+    const bool bHasCoarse = (CoarseWidth > NearWidth + 1.0f);
+    if (!bHasCoarse)
+    {
+        return RS_WeatherExposure(NearReceiver, SurfaceSlope, NearResolution, NearWidth,
+            FarCm, CaptureTopZ, Bias, NearRoof);
+    }
+
+    float NearBlend = 0.0f;
+    if (NearWidth > 0.0f)
+    {
+        const float2 NearUV = RS_CeilingUV(NearReceiver.xy, rcp(NearWidth));
+        if (all(NearUV >= 0.0f) && all(NearUV < 1.0f))
+        {
+            const float NearBorder = min(min(NearUV.x, 1.0f - NearUV.x), min(NearUV.y, 1.0f - NearUV.y));
+            NearBlend = smoothstep(0.0f, 0.15f, NearBorder);
+        }
+    }
+
+    // Fast path: inner 70% of near capture skips coarse texture fetches entirely.
+    [branch] if (NearBlend >= 0.999f)
+    {
+        float DummyBorder = 0.0f;
+        const float NearCovered = RS_WeatherCoveredSample(NearReceiver, SurfaceSlope, NearResolution, NearWidth,
+            FarCm, CaptureTopZ, Bias, NearRoof, DummyBorder);
+        return saturate(1.0f - NearCovered);
+    }
+
+    float CoarseExposure = 1.0f;
+    uint CoarseSizeX = 0u, CoarseSizeY = 0u;
+    CoarseRoof.GetDimensions(CoarseSizeX, CoarseSizeY);
+    if (CoarseSizeX >= 16u && CoarseSizeX == CoarseSizeY)
+    {
+        const float CoarseRes = (float)CoarseSizeX;
+        const float CoarseTexelCm = CoarseWidth / CoarseRes;
+        const float CoarseBias = max(Bias, min(CoarseTexelCm * 0.025f + Bias, 72.0f));
+        float CoarseBorder = 0.0f;
+        const float CoarseCovered = RS_WeatherCoveredSample(CoarseReceiver, SurfaceSlope, CoarseRes, CoarseWidth,
+            FarCm, CaptureTopZ, CoarseBias, CoarseRoof, CoarseBorder);
+        const float CoarseMaskWeight = smoothstep(0.0f, 0.12f, CoarseBorder);
+        CoarseExposure = saturate(1.0f - CoarseCovered * CoarseMaskWeight);
+    }
+
+    [branch] if (NearBlend <= 0.001f)
+    {
+        return CoarseExposure;
+    }
+
+    float DummyBorder = 0.0f;
+    const float NearCovered = RS_WeatherCoveredSample(NearReceiver, SurfaceSlope, NearResolution, NearWidth,
+        FarCm, CaptureTopZ, Bias, NearRoof, DummyBorder);
+    const float NearExposure = saturate(1.0f - NearCovered);
+    return lerp(CoarseExposure, NearExposure, NearBlend);
+}
+#endif
+#endif

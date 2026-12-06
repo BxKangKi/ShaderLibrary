@@ -1,0 +1,342 @@
+// Natural, temporally stable multi-octave water surface normals for M_Water (Raster & Hardware Ray Tracing).
+// Preserves SampleWaterSlope, WaterSurfaceNormalQuality, and WaterRainRipplesMasked signatures.
+#ifndef SL_WATER_SURFACE_HLSL
+#define SL_WATER_SURFACE_HLSL
+
+float2 SampleWaterSlope(Texture2D WaveTexture, SamplerState WaveSampler, float2 UV)
+{
+    return Texture2DSample(WaveTexture, WaveSampler, UV).rg - 0.5f;
+}
+
+float2 SampleWaterSlopeGrad(Texture2D WaveTexture, SamplerState WaveSampler, float2 UV, float2 dUVdx, float2 dUVdy)
+{
+#if PIXELSHADER
+    return Texture2DSampleGrad(WaveTexture, WaveSampler, UV, dUVdx, dUVdy).rg - 0.5f;
+#else
+    // Hit shaders have no pixel quad from which to obtain a mip gradient.
+    return Texture2DSampleLevel(WaveTexture, WaveSampler, UV, 0.0f).rg - 0.5f;
+#endif
+}
+
+float2 RotateSlope(float2 Slope, float CosA, float SinA)
+{
+    return float2(Slope.x * CosA + Slope.y * SinA, -Slope.x * SinA + Slope.y * CosA);
+}
+
+float2 RotateUV(float2 UV, float CosA, float SinA)
+{
+    return float2(UV.x * CosA - UV.y * SinA, UV.x * SinA + UV.y * CosA);
+}
+
+float2 WaterNearSlope(Texture2D WaveTexture, SamplerState WaveSampler, float2 nearUV,
+    float2 dNearDx, float2 dNearDy, float t, float safeDepth, float QualityLevel)
+{
+    const float nearFootprintSq = max(dot(dNearDx, dNearDx), dot(dNearDy, dNearDy));
+    const float aliasDamp = rcp(1.0f + nearFootprintSq * 24.0f);
+
+    const float2 w0 = SampleWaterSlopeGrad(
+        WaveTexture, WaveSampler,
+        nearUV * 0.92f + t * float2(0.036f, 0.019f),
+        dNearDx * 0.92f, dNearDy * 0.92f);
+    const float2 uv1 = RotateUV(nearUV + w0 * 0.05f, 0.7986f, 0.6018f) * 1.37f;
+    float2 w1 = SampleWaterSlopeGrad(
+        WaveTexture, WaveSampler,
+        uv1 + t * float2(-0.028f, 0.034f),
+        RotateUV(dNearDx, 0.7986f, 0.6018f) * 1.37f,
+        RotateUV(dNearDy, 0.7986f, 0.6018f) * 1.37f);
+    w1 = RotateSlope(w1, 0.7986f, 0.6018f);
+
+    float2 nearSlope = (w0 * 0.58f + w1 * (0.46f * aliasDamp));
+
+    [branch] if (QualityLevel >= 0.5f)
+    {
+        const float2 uvSwell = RotateUV(nearUV, 0.4848f, -0.8746f) * 0.49f;
+        float2 swell = SampleWaterSlopeGrad(
+            WaveTexture, WaveSampler,
+            uvSwell + t * float2(0.014f, -0.021f),
+            RotateUV(dNearDx, 0.4848f, -0.8746f) * 0.49f,
+            RotateUV(dNearDy, 0.4848f, -0.8746f) * 0.49f);
+        swell = RotateSlope(swell, 0.4848f, -0.8746f);
+        nearSlope = nearSlope * 0.76f + swell * 0.44f;
+    }
+
+    [branch] if (QualityLevel >= 1.5f)
+    {
+        const float chopFade = (1.0f - saturate(safeDepth * (1.0f / 3600.0f))) * aliasDamp;
+        [branch] if (chopFade > 0.02f)
+        {
+            const float2 uvChop = RotateUV(nearUV + w1 * 0.03f, -0.3420f, 0.9397f) * 2.13f;
+            float2 chop = SampleWaterSlopeGrad(
+                WaveTexture, WaveSampler,
+                uvChop + t * float2(-0.058f, -0.041f),
+                RotateUV(dNearDx, -0.3420f, 0.9397f) * 2.13f,
+                RotateUV(dNearDy, -0.3420f, 0.9397f) * 2.13f);
+            chop = RotateSlope(chop, -0.3420f, 0.9397f);
+            nearSlope += chop * (0.14f * chopFade * chopFade);
+        }
+    }
+
+    [branch] if (QualityLevel >= 2.5f)
+    {
+        const float microFade = (1.0f - saturate(safeDepth * (1.0f / 1500.0f))) * aliasDamp * aliasDamp;
+        [branch] if (microFade > 0.02f)
+        {
+            const float2 uvMicro = RotateUV(nearUV, 0.9272f, -0.3746f) * 3.85f;
+            float2 micro = SampleWaterSlopeGrad(
+                WaveTexture, WaveSampler,
+                uvMicro + t * float2(0.092f, -0.074f),
+                RotateUV(dNearDx, 0.9272f, -0.3746f) * 3.85f,
+                RotateUV(dNearDy, 0.9272f, -0.3746f) * 3.85f);
+            micro = RotateSlope(micro, 0.9272f, -0.3746f);
+            nearSlope += micro * (0.07f * microFade * microFade);
+        }
+    }
+    return nearSlope;
+}
+
+float2 WaterFarSlope(Texture2D WaveTexture, SamplerState WaveSampler, float2 farUV,
+    float2 dFarDx, float2 dFarDy, float t, float QualityLevel)
+{
+    float2 farSlope = SampleWaterSlopeGrad(
+        WaveTexture, WaveSampler,
+        farUV * 0.95f + t * float2(0.013f, -0.009f),
+        dFarDx * 0.95f, dFarDy * 0.95f);
+    [branch] if (QualityLevel >= 0.5f)
+    {
+        const float2 farUV2 = RotateUV(farUV, 0.6428f, 0.7660f) * 1.43f;
+        float2 farB = SampleWaterSlopeGrad(
+            WaveTexture, WaveSampler,
+            farUV2 + t * float2(-0.011f, 0.012f),
+            RotateUV(dFarDx, 0.6428f, 0.7660f) * 1.43f,
+            RotateUV(dFarDy, 0.6428f, 0.7660f) * 1.43f);
+        farB = RotateSlope(farB, 0.6428f, 0.7660f);
+        farSlope = farSlope * 0.58f + farB * 0.48f;
+    }
+    return farSlope;
+}
+
+float3 WaterSurfaceNormalQuality(Texture2D WaveTexture, SamplerState WaveSampler,
+    float2 Position, float Time, float Speed, float NearScale, float FarScale,
+    float NearStrength, float FarStrength, float ViewDepth, float BlendStart, float BlendLength,
+    float QualityLevel)
+{
+    const float safeNearScale = max(abs(isfinite(NearScale) ? NearScale : 100.0f), 100.0f);
+    const float safeFarScale = max(abs(isfinite(FarScale) ? FarScale : 100.0f), 100.0f);
+    const float2 nearUV = Position * rcp(safeNearScale);
+    const float2 farUV = Position * rcp(safeFarScale);
+    const float t = (isfinite(Time) ? Time : 0.0f) * clamp(isfinite(Speed) ? Speed : 1.0f, -4.0f, 4.0f);
+    const float safeDepth = max(isfinite(ViewDepth) ? ViewDepth : 0.0f, 0.0f);
+
+    // Compute clean, un-warped screen-space UV derivatives once so domain-warped octaves never
+    // perturb hardware mip selection or cause reflection shimmer during camera movement.
+#if PIXELSHADER
+    const float2 dNearDx = ddx(nearUV);
+    const float2 dNearDy = ddy(nearUV);
+    const float2 dFarDx = ddx(farUV);
+    const float2 dFarDy = ddy(farUV);
+#else
+    const float2 dNearDx = 0.0f, dNearDy = 0.0f, dFarDx = 0.0f, dFarDy = 0.0f;
+#endif
+    float blend = saturate((safeDepth - max(BlendStart, 0.0f)) * rcp(max(BlendLength, 100.0f)));
+    blend = blend * blend * (3.0f - 2.0f * blend);
+
+    // Explicit gradients are computed before branching. Outside the blend interval an
+    // entire octave group has exactly zero weight and cannot affect the visible normal.
+    float2 nearSlope = 0.0f;
+    float2 farSlope = 0.0f;
+    [branch] if (blend < 1.0f && NearStrength > 0.0f)
+        nearSlope = WaterNearSlope(WaveTexture, WaveSampler, nearUV, dNearDx, dNearDy, t, safeDepth, QualityLevel);
+    [branch] if (blend > 0.0f && FarStrength > 0.0f)
+        farSlope = WaterFarSlope(WaveTexture, WaveSampler, farUV, dFarDx, dFarDy, t, QualityLevel);
+    float2 slope = lerp(
+        nearSlope * (1.12f * clamp(NearStrength, 0.0f, 1.5f)),
+        farSlope * (1.05f * clamp(FarStrength, 0.0f, 1.5f)),
+        blend);
+
+    const float farFootprint = sqrt(max(dot(dFarDx, dFarDx), dot(dFarDy, dFarDy)));
+    slope *= rcp(1.0f + farFootprint * 2.5f);
+
+    if (!all(isfinite(slope))) return float3(0.0f, 0.0f, 1.0f);
+    slope = clamp(slope, -0.30f, 0.30f);
+    return float3(slope.x, slope.y, 1.0f) * rsqrt(1.0f + dot(slope, slope));
+}
+
+#include "/Plugin/ShaderLibrary/RainRipples.ush"
+
+float2 WaterRippleHash2(float2 Cell)
+{
+    return RS_RippleHash2(Cell);
+}
+
+float2 WaterRippleLayer(float2 WorldXY, float CellCm, float TimeSec, float Speed)
+{
+    // Water only uses the gradient. Inlining discards the unused crest channel.
+    return RS_SampleRippleLayer(WorldXY, CellCm, TimeSec, Speed, 0.45f, 0.3844f, 0.46f, 1.65f).xy;
+}
+
+float WaterOpacity(FMaterialPixelParameters Parameters, float Opacity, float FaceSign, float WaterDepth, float SurfaceDepth, float FadeDist)
+{
+    float front = saturate(FaceSign);
+    float depthBehind = max(WaterDepth - SurfaceDepth, 0.0f);
+    float shore = saturate(depthBehind / max(FadeDist, 1.0f));
+    shore = shore * shore * (3.0f - 2.0f * shore);
+    float ndv = saturate(abs(Parameters.CameraVector.z));
+    float fresnel = pow(1.0f - ndv, 4.0f);
+    return saturate(lerp(saturate(Opacity), 0.90f, fresnel) * shore) * front;
+}
+
+
+#include "/Plugin/ShaderLibrary/WeatherDepth.ush"
+
+// Water uses the same camera-snapped top-down R16F target as the surface decal.
+// The local-water capture proxy is below the waterline so an uncovered water surface stays exposed.
+float WaterCeilingExposure(float3 WorldPos, float3 CameraPosWS, Texture2D Roof, SamplerState RoofSampler)
+{
+    const float2 AnchorXY = floor(CameraPosWS.xy / SL_ROOF_XY_SNAP_CM) * SL_ROOF_XY_SNAP_CM;
+    const float AnchorZ = floor(CameraPosWS.z / SL_ROOF_Z_SNAP_CM + 0.5f) * SL_ROOF_Z_SNAP_CM;
+    return RS_WeatherExposure(WorldPos - float3(AnchorXY, AnchorZ), float2(0.0f, 0.0f),
+        SL_ROOF_RESOLUTION, SL_ROOF_WIDTH_CM, SL_ROOF_DEPTH_CM, SL_ROOF_TOP_OFFSET_CM, SL_ROOF_BIAS_CM, Roof);
+}
+
+// Ceiling-masked, distance-culled water rain ripples (suppressed under any roof/ceiling via RT_WeatherRoofDepth).
+float3 WaterRainRipplesMasked(
+    float3 WorldPos, float3 CameraPosWS, float Time, float ViewDepth, float RainIntensity,
+    Texture2D Roof, SamplerState RoofSampler, float3 BaseNormal)
+{
+    const float SafeRain = isfinite(RainIntensity) ? saturate(RainIntensity) : 0.0f;
+    const float SafeDepth = isfinite(ViewDepth) ? max(ViewDepth, 0.0f) : 1450.0f;
+    if (SafeRain <= 0.005f || SafeDepth >= 1450.0f) return BaseNormal;
+    const float Fade = 1.0f - smoothstep(450.0f, 1450.0f, SafeDepth);
+    [branch] if (SafeRain * Fade <= 0.008f) return BaseNormal;
+
+    const float Exposure = WaterCeilingExposure(WorldPos, CameraPosWS, Roof, RoofSampler);
+    const float Strength = SafeRain * Fade * Exposure;
+    [branch] if (Strength <= 0.008f) return BaseNormal;
+
+    const float2 G1 = WaterRippleLayer(WorldPos.xy, 24.0f, Time, 1.12f);
+    const float2 G2 = WaterRippleLayer(WorldPos.xy + float2(9.1f, 21.7f), 38.0f, Time + 0.39f, 0.86f);
+    const float2 RippleSlope = (G1 * 0.22f + G2 * 0.16f) * Strength;
+    const float3 Combined = float3(BaseNormal.xy + RippleSlope, max(BaseNormal.z, 0.25f));
+    return Combined * rsqrt(max(dot(Combined, Combined), 1.0e-6f));
+}
+
+
+// -----------------------------------------------------------------------------
+// Dynamic Water Surface Interaction (Player + Moving Dynamic Actors / Vehicles)
+// Evaluates up to 4 world-space interactors packed as:
+//   Pos[i] = (WorldX, WorldY, WorldZ, RadiusCm)
+//   Vel[i] = (VelX, VelY, SpeedCmPerSec, Strength01)
+// Returns float4(NormalSlopeX, NormalSlopeY, DisplacementZCm, FoamMask01):
+//   - Bow parting trough directly along the actor's travel path
+//   - Trailing Kelvin V-wake ridges (~19.5 deg half-angle) behind moving bodies
+//   - Animated outward-radiating concentric ripples near the waterline
+// -----------------------------------------------------------------------------
+float4 WaterInteractionWake(
+    float3 WorldPos,
+    float Time,
+    float4 Pos0, float4 Vel0,
+    float4 Pos1, float4 Vel1,
+    float4 Pos2, float4 Vel2,
+    float4 Pos3, float4 Vel3)
+{
+    const float4 Positions[4] = { Pos0, Pos1, Pos2, Pos3 };
+    const float4 Velocities[4] = { Vel0, Vel1, Vel2, Vel3 };
+
+    float2 TotalSlope = float2(0.0f, 0.0f);
+    float TotalDispZ = 0.0f;
+    float TotalFoam = 0.0f;
+
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        const float Radius = Positions[i].w;
+        const float Strength = saturate(Velocities[i].w);
+        if (Radius <= 1.0f || Strength <= 0.005f) continue;
+
+        // Vertical proximity gate: only bodies near the water plane disturb the surface.
+        const float VerticalGap = abs(WorldPos.z - Positions[i].z);
+        const float VerticalGate = 1.0f - smoothstep(Radius * 1.4f, Radius * 2.8f + 120.0f, VerticalGap);
+        if (VerticalGate <= 0.001f) continue;
+
+        const float2 Delta = WorldPos.xy - Positions[i].xy;
+        const float DistSq = dot(Delta, Delta);
+        const float MaxRange = max(Radius * 10.0f, 900.0f);
+        if (DistSq >= MaxRange * MaxRange) continue;
+
+        const float Dist = sqrt(max(DistSq, 1.0e-4f));
+        const float2 RadialDir = Delta * rcp(Dist);
+        const float Weight = Strength * VerticalGate;
+
+        // 1) Concentric radiating ripples around moving/bobbing actors.
+        const float RippleEnv = exp(-Dist / max(Radius * 3.4f, 180.0f)) * smoothstep(Radius * 0.25f, Radius * 0.9f, Dist);
+        const float RippleFreq = 6.2831853f / max(Radius * 0.65f, 38.0f);
+        const float RipplePhase = Dist * RippleFreq - Time * 7.5f;
+        const float RippleHeight = sin(RipplePhase) * RippleEnv * 5.5f * Weight;
+        const float RippleSlopeMag = cos(RipplePhase) * RippleFreq * RippleEnv * 5.5f * Weight;
+        TotalDispZ += RippleHeight;
+        TotalSlope += RadialDir * clamp(RippleSlopeMag, -0.45f, 0.45f);
+
+        // 2) Directional bow parting & Kelvin V-wake for horizontally moving bodies.
+        const float2 VelXY = Velocities[i].xy;
+        const float Speed = max(Velocities[i].z, length(VelXY));
+        const float MoveFactor = saturate((Speed - 15.0f) / 380.0f);
+        if (MoveFactor > 0.01f)
+        {
+            const float2 MoveDir = VelXY * rcp(max(length(VelXY), 1.0e-4f));
+            const float2 MovePerp = float2(-MoveDir.y, MoveDir.x);
+
+            // Along > 0 is ahead of the body; Behind > 0 is trailing behind the body.
+            const float Along = dot(Delta, MoveDir);
+            const float Across = dot(Delta, MovePerp);
+            const float AbsAcross = abs(Across);
+            const float Behind = max(-Along, 0.0f);
+
+            // Parting trough directly around and immediately behind the body's hull/torso.
+            const float TroughAlong = exp(-abs(Along + Radius * 0.35f) / max(Radius * 1.4f, 80.0f));
+            const float TroughAcross = exp(-(Across * Across) / max(Radius * Radius * 0.85f, 1600.0f));
+            const float PartingTrough = -10.0f * TroughAlong * TroughAcross * MoveFactor * Weight;
+            TotalDispZ += PartingTrough;
+
+            // Lateral parting slope pushing water outward from the travel centerline.
+            const float LateralSign = (Across >= 0.0f) ? 1.0f : -1.0f;
+            TotalSlope += MovePerp * (LateralSign * TroughAlong * TroughAcross * MoveFactor * Weight * 0.38f);
+
+            // Kelvin V-wake arms (~19.5 deg half-angle: tan(19.5 deg) ~= 0.354).
+            const float WakeHalfWidth = Radius * 0.70f + Behind * 0.36f;
+            const float WakeBand = exp(-abs(AbsAcross - WakeHalfWidth) / max(Radius * 0.55f + Behind * 0.08f, 32.0f));
+            const float WakeLengthFade = smoothstep(0.0f, Radius * 0.8f, Behind)
+                * exp(-Behind / max(Radius * 7.5f + Speed * 0.75f, 420.0f));
+            const float WakeFreq = 6.2831853f / max(Radius * 0.75f, 48.0f);
+            const float WakePhase = (AbsAcross - WakeHalfWidth) * WakeFreq - Time * 9.0f;
+            const float WakeAmp = WakeBand * WakeLengthFade * MoveFactor * Weight;
+
+            TotalDispZ += (0.55f + 0.45f * sin(WakePhase)) * 8.5f * WakeAmp;
+            TotalSlope += MovePerp * (LateralSign * cos(WakePhase) * 0.42f * WakeAmp);
+            TotalFoam += saturate(WakeAmp * 1.35f + TroughAlong * TroughAcross * MoveFactor * Weight * 0.65f);
+        }
+        TotalFoam += saturate(RippleEnv * Weight * 0.35f);
+    }
+
+    return float4(
+        clamp(TotalSlope.x, -0.75f, 0.75f),
+        clamp(TotalSlope.y, -0.75f, 0.75f),
+        clamp(TotalDispZ, -22.0f, 22.0f),
+        saturate(TotalFoam));
+}
+
+// Convenience wrapper that perturbs a world-space water normal using WaterInteractionWake().
+float3 ApplyWaterInteractionNormal(
+    float3 BaseNormal,
+    float3 WorldPos,
+    float Time,
+    float4 Pos0, float4 Vel0,
+    float4 Pos1, float4 Vel1,
+    float4 Pos2, float4 Vel2,
+    float4 Pos3, float4 Vel3)
+{
+    const float4 Wake = WaterInteractionWake(WorldPos, Time, Pos0, Vel0, Pos1, Vel1, Pos2, Vel2, Pos3, Vel3);
+    const float3 Combined = float3(BaseNormal.xy + Wake.xy, max(BaseNormal.z, 0.25f));
+    return Combined * rsqrt(max(dot(Combined, Combined), 1.0e-6f));
+}
+
+#endif
